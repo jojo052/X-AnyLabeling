@@ -20,6 +20,7 @@ from anylabeling.views.labeling.utils.theme import get_theme
 from anylabeling.services.auto_labeling import (
     _BATCH_PROCESSING_INVALID_MODELS,
     _BATCH_PROCESSING_TEXT_PROMPT_MODELS,
+    _BATCH_PROCESSING_VIDEO_TEXT_PROMPT_MODELS,
     _BATCH_PROCESSING_VIDEO_MODELS,
     _SKIP_DET_MODELS,
 )
@@ -69,7 +70,8 @@ class TextInputDialog(QDialog):
 
         self.setLayout(layout)
         t = get_theme()
-        self.setStyleSheet(f"""
+        self.setStyleSheet(
+            f"""
             QDialog {{
                 background-color: {t["background"]};
                 border-radius: 10px;
@@ -129,7 +131,8 @@ class TextInputDialog(QDialog):
             QPushButton[text="Cancel"]:pressed {{
                 background-color: {t["surface"]};
             }}
-        """)
+        """
+        )
 
     def get_input_text(self):
         if self.exec() == QDialog.DialogCode.Accepted:
@@ -213,21 +216,21 @@ def _reset_auto_labeling_tracker(self):
 
 
 def save_auto_labeling_result(self, image_file, auto_labeling_result):
+    if auto_labeling_result is None:
+        logger.error(
+            "Skip saving auto labeling result because model prediction failed "
+            f"for image file '{image_file}'"
+        )
+        return False
     try:
         label_file = osp.splitext(image_file)[0] + ".json"
         if self.output_dir:
             label_file = osp.join(self.output_dir, osp.basename(label_file))
 
-        if auto_labeling_result is None:
-            new_shapes = []
-            new_description = ""
-            replace = True
-        else:
-            new_shapes = [
-                shape.to_dict() for shape in auto_labeling_result.shapes
-            ]
-            new_description = auto_labeling_result.description
-            replace = auto_labeling_result.replace
+        new_shapes = [shape.to_dict() for shape in auto_labeling_result.shapes]
+        new_description = auto_labeling_result.description
+        replace = auto_labeling_result.replace
+        metadata = getattr(auto_labeling_result, "metadata", {}) or {}
 
         if osp.exists(label_file):
             with io_open(label_file, "r") as f:
@@ -264,13 +267,36 @@ def save_auto_labeling_result(self, image_file, auto_labeling_result):
                 "description": new_description,
             }
 
+        if metadata:
+            frame_metadata = dict(metadata)
+            review_queue = frame_metadata.pop("review_queue", None)
+            data["autoLabeling"] = frame_metadata
+            if review_queue is not None:
+                review_file = osp.join(
+                    osp.dirname(label_file), "xanylabeling_review_queue.json"
+                )
+                review_data = {
+                    "version": 1,
+                    "sequence_id": metadata.get("sequence_id"),
+                    "segments": review_queue,
+                }
+                with io_open(review_file, "w") as review_stream:
+                    json.dump(
+                        review_data,
+                        review_stream,
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+
         with io_open(label_file, "w") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        return True
 
     except Exception as e:
         logger.error(
             f"Failed to save auto labeling result for image file '{image_file}': {str(e)}"
         )
+        return False
 
 
 class BatchProcessingThread(QThread):
@@ -296,6 +322,9 @@ class BatchProcessingThread(QThread):
         self.text_prompt = text_prompt
         self.run_tracker = run_tracker
         self.skip_detection = skip_detection
+        self.sequence_start_index = image_index
+        self.sequence_directory = None
+        self.sequence_frame_index = -1
 
     def run(self):
         total_images = len(self.image_list)
@@ -311,11 +340,30 @@ class BatchProcessingThread(QThread):
                 )
 
                 if self.text_prompt:
+                    prediction_kwargs = {
+                        "text_prompt": self.text_prompt,
+                        "run_tracker": self.run_tracker,
+                        "batch": True,
+                    }
+                    if (
+                        self.model_type
+                        in _BATCH_PROCESSING_VIDEO_TEXT_PROMPT_MODELS
+                    ):
+                        current_directory = osp.abspath(
+                            osp.dirname(image_file)
+                        )
+                        if current_directory != self.sequence_directory:
+                            self.sequence_directory = current_directory
+                            self.sequence_frame_index = 0
+                        else:
+                            self.sequence_frame_index += 1
+                        prediction_kwargs["frame_index"] = (
+                            self.sequence_frame_index
+                        )
                     result = self.app.auto_labeling_widget.model_manager.predict_shapes(
                         self.app.image,
                         image_file,
-                        text_prompt=self.text_prompt,
-                        batch=True,
+                        **prediction_kwargs,
                     )
                 elif self.run_tracker:
                     result = self.app.auto_labeling_widget.model_manager.predict_shapes(
@@ -338,7 +386,14 @@ class BatchProcessingThread(QThread):
                         existing_shapes=existing_shapes,
                     )
 
-                save_auto_labeling_result(self.app, image_file, result)
+                if result is None:
+                    raise RuntimeError(
+                        f"Model prediction failed for {image_file}"
+                    )
+                if not save_auto_labeling_result(self.app, image_file, result):
+                    raise RuntimeError(
+                        f"Could not save auto labeling result for {image_file}"
+                    )
                 self.image_index += 1
 
             self.app.image_index = self.image_index
@@ -411,6 +466,8 @@ def process_next_image(self, progress_dialog, batch=True):
         self._batch_thread.start()
         return
 
+    sequence_directory = None
+    sequence_frame_index = -1
     try:
         while (self.image_index < total_images) and (
             not self.cancel_processing
@@ -437,12 +494,24 @@ def process_next_image(self, progress_dialog, batch=True):
                 batch = False
 
             if self.text_prompt:
+                prediction_kwargs = {
+                    "text_prompt": self.text_prompt,
+                    "run_tracker": self.run_tracker,
+                    "batch": batch,
+                }
+                if model_type in _BATCH_PROCESSING_VIDEO_TEXT_PROMPT_MODELS:
+                    current_directory = osp.abspath(osp.dirname(image_file))
+                    if current_directory != sequence_directory:
+                        sequence_directory = current_directory
+                        sequence_frame_index = 0
+                    else:
+                        sequence_frame_index += 1
+                    prediction_kwargs["frame_index"] = sequence_frame_index
                 auto_labeling_result = (
                     self.auto_labeling_widget.model_manager.predict_shapes(
                         self.image,
                         image_file,
-                        text_prompt=self.text_prompt,
-                        batch=batch,
+                        **prediction_kwargs,
                     )
                 )
             elif self.run_tracker:
@@ -476,9 +545,16 @@ def process_next_image(self, progress_dialog, batch=True):
                 )
 
             if batch:
-                save_auto_labeling_result(
+                if auto_labeling_result is None:
+                    raise RuntimeError(
+                        f"Model prediction failed for {image_file}"
+                    )
+                if not save_auto_labeling_result(
                     self, image_file, auto_labeling_result
-                )
+                ):
+                    raise RuntimeError(
+                        f"Could not save auto labeling result for {image_file}"
+                    )
 
             self.image_index += 1
 
@@ -544,7 +620,8 @@ def show_progress_dialog_and_process(self):
         progress_bar.valueChanged.connect(update_progress)
 
     t = get_theme()
-    progress_dialog.setStyleSheet(f"""
+    progress_dialog.setStyleSheet(
+        f"""
         QProgressDialog {{
             background-color: {t["background"]};
             border-radius: 12px;
@@ -594,7 +671,8 @@ def show_progress_dialog_and_process(self):
         QPushButton:pressed {{
             background-color: {t["surface"]};
         }}
-    """)
+    """
+    )
     progress_dialog.canceled.connect(lambda: cancel_operation(self))
     progress_dialog.show()
 
@@ -675,6 +753,12 @@ def run_all_images(self):
             if self.text_prompt:
                 show_progress_dialog_and_process(self)
         else:
+            show_progress_dialog_and_process(self)
+    elif model_type in _BATCH_PROCESSING_VIDEO_TEXT_PROMPT_MODELS:
+        text_input_dialog = TextInputDialog(parent=self)
+        self.text_prompt = text_input_dialog.get_input_text()
+        if self.text_prompt:
+            self.run_tracker = True
             show_progress_dialog_and_process(self)
     elif model_type in _BATCH_PROCESSING_TEXT_PROMPT_MODELS:
         text_input_dialog = TextInputDialog(parent=self)

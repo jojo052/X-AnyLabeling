@@ -87,6 +87,7 @@ _CUSTOM_MODELS = [
     "yolo26_pose_track",
     "u_rtdetr",
     "yoloe",
+    "yoloe_sam2_video",
     "ppocr_v5",
     "ppocr_v6",
     "deimv2",
@@ -136,6 +137,7 @@ _AUTO_LABELING_MASK_FINENESS_MODELS = [
     "grounding_sam2",
     "edge_sam",
     "rfdetr_seg",
+    "yoloe_sam2_video",
 ]
 
 
@@ -179,6 +181,8 @@ _AUTO_LABELING_API_TOKEN_MODELS = [
 # --- set_auto_labeling_reset_tracker ---
 _AUTO_LABELING_RESET_TRACKER_MODELS = [
     "remote_server",
+    "yoloe",
+    "yoloe_sam2_video",
     "yolov5_det_track",
     "yolov8_det_track",
     "yolov8_obb_track",
@@ -257,6 +261,7 @@ _AUTO_LABELING_CONF_MODELS = [
     "yolo26_pose_track",
     "u_rtdetr",
     "yoloe",
+    "yoloe_sam2_video",
     "grounding_sam2",
 ]
 
@@ -303,6 +308,7 @@ _AUTO_LABELING_IOU_MODELS = [
     "yolo26_obb_track",
     "yolo26_pose_track",
     "yoloe",
+    "yoloe_sam2_video",
 ]
 
 
@@ -366,6 +372,7 @@ _AUTO_LABELING_PRESERVE_EXISTING_ANNOTATIONS_STATE_MODELS = [
     "yolo26_pose_track",
     "u_rtdetr",
     "yoloe",
+    "yoloe_sam2_video",
     "segment_anything_2_video",
 ]
 
@@ -421,6 +428,12 @@ _BATCH_PROCESSING_TEXT_PROMPT_MODELS = [
     "grounding_sam2",
     "segment_anything_3",
     "yoloe",
+]
+
+
+# --- batch_processing_video_text_prompt_models ---
+_BATCH_PROCESSING_VIDEO_TEXT_PROMPT_MODELS = [
+    "yoloe_sam2_video",
 ]
 
 

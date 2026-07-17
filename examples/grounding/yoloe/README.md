@@ -135,3 +135,172 @@ Process multiple images efficiently using consistent detection parameters.
 - **Prompt-Free:** Leave text field empty to use configured class vocabulary for all images
 
 > **Note:** Visual prompting is not available in batch mode due to its interactive nature.
+
+## Open-Vocabulary Video Tracking
+
+Load the built-in `YOLOE-11-S-TrackTrack` configuration to assign a stable
+`group_id` to each detected instance across consecutive video frames. The
+`group_id` is the object's `track_id` and is preserved by MOT and MOTS export.
+
+The tracking configuration supports text prompting and prompt-free detection:
+
+1. Load a video or an ordered directory of video frames.
+2. Select `YOLOE-11-S-TrackTrack` from the model list.
+3. Enter one or more object names, or leave the text field empty to use the
+   configured vocabulary.
+4. Run the current frame and verify the detections.
+5. Press `Ctrl+M` on Windows/Linux or `Cmd+M` on macOS to process the remaining
+   frames.
+6. Use the Group ID Manager (`Alt+G`) to review or correct object identities.
+
+Run `Reset Tracker` before starting a different video. Changing the text prompt
+automatically resets the tracker because numeric class IDs belong to the active
+prompt vocabulary.
+
+Tracking can recover brief missed detections within `track_buffer`. Long
+occlusions, visually similar instances, abrupt camera cuts, and fast small
+objects can still cause identity switches. Review these cases before exporting
+training data.
+
+## YOLOE + SAM 2 Identity-Consistent Video Annotation
+
+The `YOLOE-11-S + SAM 2 Video (Tiny)` model combines periodic
+open-vocabulary discovery with mask propagation:
+
+```text
+YOLOE keyframe detection
+→ one-to-one association with active tracks
+→ current-frame SAM 2 reseeding for new or drifted targets
+→ SAM 2 propagation between keyframes
+→ temporal quality checks
+→ human-review queue
+```
+
+The scheduler owns the persistent integer identity. The same value is written
+to `Shape.group_id`, passed to SAM 2 as its object ID, and exported as the MOT
+or MOTS track ID.
+
+### SAM 2 Camera Dependency
+
+X-AnyLabeling's incremental frame API uses the Camera Predictor branch linked
+by the existing SAM 2 video configurations. Pin the dependency for a
+reproducible environment:
+
+```bash
+git clone https://github.com/CVHub520/segment-anything-2.git sam2-xany
+cd sam2-xany
+git checkout 9238368a6db458f2e693bd10919f9827a09240cf
+SAM2_BUILD_CUDA=0 python -m pip install --no-build-isolation -e .
+```
+
+`SAM2_BUILD_CUDA=0` disables the optional connected-components extension.
+YOLOE and SAM 2 model inference still run on CUDA. The composite model detects
+the missing extension and disables hole-filling postprocessing automatically.
+
+Download the matching SAM 2 Tiny checkpoint:
+
+```bash
+mkdir -p ~/models/sam2
+curl -L \
+  https://dl.fbaipublicfiles.com/segment_anything_2/072824/sam2_hiera_tiny.pt \
+  -o ~/models/sam2/sam2_hiera_tiny.pt
+```
+
+### X-AnyLabeling Workflow
+
+1. Convert a video to an ordered frame directory or open a video through the
+   existing X-AnyLabeling video import flow.
+2. Select `YOLOE-11-S + SAM 2 Video (Tiny)`.
+3. Enter period-separated classes such as
+   `basketball.person.basketball hoop`.
+4. Run batch processing over the ordered frames.
+5. Review shapes whose `needs_review` field is true and inspect
+   `xanylabeling_review_queue.json` for merged abnormal frame ranges.
+6. Correct masks, labels, and `group_id` values with the existing canvas,
+   Label Manager, and Group ID Manager.
+7. Export MOT or MOTS when cross-frame identity is required. Export YOLO or
+   COCO after review for closed-set detector training.
+
+The model resets temporal state when the prompt, frame directory, or frame
+order changes. Failed model calls leave existing annotation JSON files intact.
+Each recursively scanned frame directory starts its own zero-based sequence.
+
+### Quality-Control Signals
+
+The review queue records:
+
+- class jitter on a persistent identity;
+- detector-to-SAM mask and bounding-box disagreement;
+- mask drift, center jumps, and abrupt area changes;
+- track breaks beyond `max_lost_frames`;
+- duplicate tracks whose SAM masks converge on the same visible object;
+- retired tracks followed by newly allocated identities.
+
+Each frame JSON stores its keyframe flag, relative frame index, review reasons,
+and per-shape source. The queue sidecar stores merged frame ranges, affected
+track IDs, metrics, severity, and review status.
+
+### Reproducible CLI Test
+
+Use the included script to extract a consecutive clip, run the real composite
+model, save X-AnyLabeling JSON files, and calculate track continuity:
+
+```bash
+python examples/grounding/yoloe/run_yoloe_sam2_video.py \
+  --video /path/to/input.mp4 \
+  --output /path/to/output-run \
+  --yoloe-model ~/models/yoloe/yoloe-11s-seg.pt \
+  --yoloe-pf-model ~/models/yoloe/yoloe-11s-seg-pf.pt \
+  --embedding-model ~/models/yoloe/mobileclip_blt.pt \
+  --sam2-model ~/models/sam2/sam2_hiera_tiny.pt \
+  --prompt 'basketball.person.basketball hoop' \
+  --redetect-interval 15 \
+  --conf 0.10 \
+  --max-frames 300
+```
+
+The output contains:
+
+```text
+frames/                              extracted sequential frames
+labels/frame_XXXXXX.json             editable X-AnyLabeling annotations
+labels/xanylabeling_review_queue.json
+summary.json                         first/last frame, gaps, speed, review count
+```
+
+Render a compact video that overlays labels and persistent group IDs:
+
+```bash
+python examples/grounding/yoloe/render_video_annotation_preview.py \
+  --run-dir /path/to/output-run \
+  --fps 30
+```
+
+The default class-specific confidence policy keeps `basketball` at the global
+threshold while applying stricter thresholds to `person` and
+`basketball hoop`. This retains small moving balls and reduces low-confidence
+person false positives.
+
+### Basketball Resolution Benchmark
+
+Compare full-frame 640, full-frame 1280, and overlapping 960-pixel tiles on
+ground-truth YOLO labels. Class `0` is treated as the moving basketball. The
+benchmark selects frames by ground-truth center speed and reports small-object
+recall, false positives, consecutive misses, throughput, and a confidence
+threshold sweep:
+
+```bash
+python examples/grounding/yoloe/benchmark_ball_resolution.py \
+  --video /path/to/010.mp4 \
+  --labels /path/to/labels/train \
+  --output /path/to/ball-resolution-benchmark \
+  --yoloe-model ~/models/yoloe/yoloe-11s-seg.pt \
+  --yoloe-pf-model ~/models/yoloe/yoloe-11s-seg-pf.pt \
+  --embedding-model ~/models/yoloe/mobileclip_blt.pt \
+  --conf 0.05 \
+  --min-speed 30 \
+  --max-speed 100
+```
+
+The tiled mode uses 960-pixel tiles with 20 percent overlap by default and
+maps all detections back to source-video coordinates before NMS.

@@ -29,6 +29,7 @@ from anylabeling.services.auto_labeling import (
     _AUTO_LABELING_CROPPING_MODE_MODELS,
     _AUTO_LABELING_PRESERVE_EXISTING_ANNOTATIONS_STATE_MODELS,
     _AUTO_LABELING_PROMPT_MODELS,
+    _BATCH_PROCESSING_VIDEO_TEXT_PROMPT_MODELS,
     _ON_NEXT_FILES_CHANGED_MODELS,
 )
 
@@ -2261,6 +2262,27 @@ class ModelManager(QObject):
                     f"❌ Error in loading model: {model_config['type']} with error: {str(e)}"
                 )
                 return
+        elif model_config["type"] == "yoloe_sam2_video":
+            from .yoloe_sam2_video import YOLOESAM2Video
+
+            try:
+                model_config["model"] = YOLOESAM2Video(
+                    model_config, on_message=self.new_model_status.emit
+                )
+                self.auto_segmentation_model_unselected.emit()
+                logger.info(
+                    f"✅ Model loaded successfully: {model_config['type']}"
+                )
+            except Exception as e:  # noqa
+                template = "Error in loading model: {error_message}"
+                translated_template = self.tr(template)
+                error_text = translated_template.format(error_message=str(e))
+                self.new_model_status.emit(error_text)
+                logger.error(
+                    f"❌ Error in loading model: {model_config['type']} "
+                    f"with error: {str(e)}"
+                )
+                return
         elif model_config["type"] == "u_rtdetr":
             from .u_rtdetr import U_RTDETR
 
@@ -2391,6 +2413,7 @@ class ModelManager(QObject):
         run_tracker=False,
         batch=False,
         existing_shapes=None,
+        frame_index=None,
     ):
         """Predict shapes.
         NOTE: This function is blocking. The model can take a long time to
@@ -2406,7 +2429,26 @@ class ModelManager(QObject):
             return
 
         try:
-            if text_prompt is not None:
+            if (
+                model_config["type"]
+                in _BATCH_PROCESSING_VIDEO_TEXT_PROMPT_MODELS
+                and frame_index is not None
+            ):
+                auto_labeling_result = model_config["model"].predict_shapes(
+                    image,
+                    filename,
+                    text_prompt=text_prompt,
+                    run_tracker=run_tracker,
+                    frame_index=frame_index,
+                )
+            elif text_prompt is not None and run_tracker is True:
+                auto_labeling_result = model_config["model"].predict_shapes(
+                    image,
+                    filename,
+                    text_prompt=text_prompt,
+                    run_tracker=run_tracker,
+                )
+            elif text_prompt is not None:
                 auto_labeling_result = model_config["model"].predict_shapes(
                     image, filename, text_prompt=text_prompt
                 )
@@ -2440,6 +2482,9 @@ class ModelManager(QObject):
             translated_template = self.tr(template)
             error_text = translated_template.format(error_message=str(e))
             self.new_model_status.emit(error_text)
+            if batch:
+                self.prediction_finished.emit()
+                raise
 
         self.prediction_finished.emit()
 
@@ -2451,6 +2496,7 @@ class ModelManager(QObject):
         text_prompt=None,
         run_tracker=False,
         existing_shapes=None,
+        frame_index=None,
     ):
         """Predict shapes.
         This function starts a thread to run the prediction.
@@ -2489,7 +2535,28 @@ class ModelManager(QObject):
                 return
 
             self.model_execution_thread = QThread()
-            if text_prompt is not None:
+            if (
+                _config_snapshot["type"]
+                in _BATCH_PROCESSING_VIDEO_TEXT_PROMPT_MODELS
+                and frame_index is not None
+            ):
+                self.model_execution_worker = GenericWorker(
+                    self.predict_shapes,
+                    image,
+                    filename,
+                    text_prompt=text_prompt,
+                    run_tracker=run_tracker,
+                    frame_index=frame_index,
+                )
+            elif text_prompt is not None and run_tracker is True:
+                self.model_execution_worker = GenericWorker(
+                    self.predict_shapes,
+                    image,
+                    filename,
+                    text_prompt=text_prompt,
+                    run_tracker=run_tracker,
+                )
+            elif text_prompt is not None:
                 self.model_execution_worker = GenericWorker(
                     self.predict_shapes,
                     image,
