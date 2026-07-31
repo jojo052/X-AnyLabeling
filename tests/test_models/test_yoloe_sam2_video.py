@@ -1,0 +1,203 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+
+pytest.importorskip("lap")
+
+from anylabeling.services.auto_labeling.video_annotation_scheduler import (
+    VideoFrameAnnotation,
+)
+from anylabeling.services.auto_labeling.yoloe_sam2_video import (
+    YOLOESAM2Video,
+)
+from anylabeling.services.auto_labeling.video_tracking import (
+    QUALITY_MODEL_DISAGREEMENT,
+    QualityEvent,
+    VideoDetection,
+)
+
+
+class FakeScheduler:
+    """Record sequence restarts without loading YOLOE or SAM 2."""
+
+    def __init__(self) -> None:
+        self.sequence_id = None
+        self.text_prompt = ""
+        self.frame_index = -1
+        self.starts: list[tuple[str, str]] = []
+        self.processed: list[int] = []
+        self.reset_count = 0
+
+    def reset(self) -> None:
+        """Record a complete sequence reset."""
+        self.reset_count += 1
+        self.sequence_id = None
+        self.text_prompt = ""
+        self.frame_index = -1
+
+    def start_sequence(self, sequence_id: str, text_prompt: str) -> None:
+        """Reset the fake temporal state."""
+        self.sequence_id = sequence_id
+        self.text_prompt = text_prompt
+        self.frame_index = -1
+        self.starts.append((sequence_id, text_prompt))
+
+    def process_frame(
+        self, frame: object, frame_index: int
+    ) -> VideoFrameAnnotation:
+        """Accept one strictly sequential frame."""
+        del frame
+        if frame_index != self.frame_index + 1:
+            raise ValueError("non-sequential frame")
+        self.frame_index = frame_index
+        self.processed.append(frame_index)
+        return VideoFrameAnnotation(
+            frame_index=frame_index,
+            observations={},
+            sources={},
+            keyframe=frame_index == 0,
+        )
+
+    def review_queue(self) -> list[dict[str, object]]:
+        """Return an empty review queue for metadata conversion."""
+        return []
+
+
+class FakeDetector:
+    """Record detector tracker resets."""
+
+    def __init__(self) -> None:
+        self.reset_count = 0
+
+    def set_auto_labeling_reset_tracker(self) -> None:
+        """Record one detector tracker reset."""
+        self.reset_count += 1
+
+
+def _model() -> YOLOESAM2Video:
+    """Construct the composite wrapper without loading inference backends."""
+    model = YOLOESAM2Video.__new__(YOLOESAM2Video)
+    model.scheduler = FakeScheduler()
+    model.detector = FakeDetector()
+    model._sequence_directory = None
+    model._last_filename = None
+    model.replace = True
+    model.output_mode = "polygon"
+    model.epsilon = 0.001
+    return model
+
+
+def _frame(path: Path) -> str:
+    """Create a small RGB frame and return its path."""
+    Image.new("RGB", (8, 6), "white").save(path)
+    return str(path)
+
+
+def test_prompt_change_restarts_sequence_and_drops_old_temporal_state(
+    tmp_path: Path,
+) -> None:
+    """Changing the vocabulary should begin a clean sequence at frame zero."""
+    model = _model()
+    first = _frame(tmp_path / "frame_0001.jpg")
+    second = _frame(tmp_path / "frame_0002.jpg")
+
+    model.predict_shapes(object(), first, "player.ball", True, 0)
+    model.predict_shapes(object(), second, "player.ball", True, 1)
+    result = model.predict_shapes(object(), second, "ball", True, 1)
+
+    assert model.scheduler.processed == [0, 1, 0]
+    assert [prompt for _, prompt in model.scheduler.starts] == [
+        "player.ball",
+        "ball",
+    ]
+    assert result.metadata["frame_index"] == 0
+
+
+def test_repeating_or_reversing_interactive_frame_restarts_sequence(
+    tmp_path: Path,
+) -> None:
+    """Interactive navigation should not corrupt camera memory ordering."""
+    model = _model()
+    first = _frame(tmp_path / "frame_0001.jpg")
+    second = _frame(tmp_path / "frame_0002.jpg")
+
+    model.predict_shapes(object(), first, "player", True)
+    model.predict_shapes(object(), second, "player", True)
+    model.predict_shapes(object(), second, "player", True)
+    model.predict_shapes(object(), first, "player", True)
+
+    assert model.scheduler.processed == [0, 1, 0, 0]
+    assert len(model.scheduler.starts) == 3
+
+
+def test_annotation_conversion_preserves_identity_and_review_metadata() -> (
+    None
+):
+    """Convert a scheduler observation without losing identity metadata."""
+    model = _model()
+    model.scheduler.sequence_id = "clip-a"
+    mask = np.zeros((20, 20), dtype=bool)
+    mask[4:12, 5:14] = True
+    observation = VideoDetection(
+        bbox=np.asarray([5, 4, 14, 12], dtype=np.float64),
+        label="vehicle",
+        score=0.87,
+        class_id=3,
+        mask=mask,
+    )
+    event = QualityEvent(
+        event_type=QUALITY_MODEL_DISAGREEMENT,
+        start_frame=4,
+        end_frame=4,
+        track_id=9,
+        severity=0.8,
+    )
+    annotation = VideoFrameAnnotation(
+        frame_index=4,
+        observations={9: observation},
+        sources={9: "sam2_propagation"},
+        keyframe=False,
+        events=[event],
+    )
+
+    polygon = model._annotation_to_shapes(annotation)[0]
+    assert polygon.shape_type == "polygon"
+    assert polygon.group_id == 9
+    assert polygon.label == "vehicle"
+    assert polygon.score == pytest.approx(0.87)
+    assert polygon.other_data == {
+        "track_source": "sam2_propagation",
+        "sequence_id": "clip-a",
+        "frame_index": 4,
+        "keyframe": False,
+        "needs_review": True,
+        "review_reasons": [QUALITY_MODEL_DISAGREEMENT],
+        "review_status": "pending",
+    }
+
+    model.output_mode = "rectangle"
+    rectangle = model._annotation_to_shapes(annotation)[0]
+    assert rectangle.shape_type == "rectangle"
+    assert rectangle.group_id == 9
+    assert len(rectangle.points) == 4
+
+    metadata = model._annotation_metadata(annotation)
+    assert metadata["frame_index"] == 4
+    assert metadata["review_required"] is True
+    assert metadata["review_reasons"] == [QUALITY_MODEL_DISAGREEMENT]
+
+
+def test_reset_tracker_clears_both_backends_and_sequence_paths() -> None:
+    """Reset the scheduler, detector tracker, and wrapper path state."""
+    model = _model()
+    model._sequence_directory = "/frames/clip-a"
+    model._last_filename = "/frames/clip-a/frame_001.jpg"
+
+    model.set_auto_labeling_reset_tracker()
+
+    assert model.scheduler.reset_count == 1
+    assert model.detector.reset_count == 1
+    assert model._sequence_directory is None
+    assert model._last_filename is None

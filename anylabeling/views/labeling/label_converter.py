@@ -57,6 +57,25 @@ class LabelConverter:
     #################################################
     #                Helper Methods                 #
     #################################################
+    @staticmethod
+    def _extract_frame_id(file_name: str) -> int:
+        """Extract the final numeric frame identifier from a file name.
+
+        Args:
+            file_name (str): Label file name or path.
+
+        Returns:
+            int: Final numeric identifier in the stem, or ``0`` when the
+                stem contains no digits.
+
+        Examples:
+            >>> LabelConverter._extract_frame_id("clip-frame_12.json")
+            12
+        """
+        stem = osp.splitext(osp.basename(file_name))[0]
+        numeric_parts = re.findall(r"\d+", stem)
+        return int(numeric_parts[-1]) if numeric_parts else 0
+
     def calculate_normalized_bbox(self, poly, img_w, img_h):
         """
         Calculate the minimum bounding box for a set of four points and return the YOLO format rectangle representation (normalized).
@@ -1881,18 +1900,29 @@ class LabelConverter:
 
         label_file_list = os.listdir(input_path)
         label_file_list.sort(
-            key=lambda x: (
-                int(osp.splitext(x.rsplit("-", 1)[-1])[0])
-                if osp.splitext(x.rsplit("-", 1)[-1])[0].isdigit()
-                else 0
+            key=lambda file_name: (
+                self._extract_frame_id(file_name),
+                file_name,
             )
         )
 
         for label_file_name in label_file_list:
-            if not label_file_name.endswith("json"):
+            if not label_file_name.endswith(".json"):
                 continue
             label_file = os.path.join(input_path, label_file_name)
             data = self.read_json(label_file)
+            required_fields = {
+                "imageWidth",
+                "imageHeight",
+                "imagePath",
+                "shapes",
+            }
+            if not required_fields.issubset(data):
+                logger.info(
+                    "Skipping non-frame JSON sidecar during MOT export: "
+                    f"{label_file_name}"
+                )
+                continue
 
             seg_len += 1
             if im_widht is None:
@@ -1902,12 +1932,7 @@ class LabelConverter:
             if im_ext is None:
                 im_ext = osp.splitext(osp.basename(data["imagePath"]))[-1]
 
-            frame_id = osp.splitext(label_file_name.rsplit("_")[-1])[0]
-            if frame_id.isdigit():
-                frame_id = int(frame_id)
-            else:
-                match = re.search(r"\d+", frame_id)
-                frame_id = int(match.group()) if match else 0
+            frame_id = self._extract_frame_id(label_file_name)
 
             for shape in data["shapes"]:
                 if shape["shape_type"] != "rectangle":
@@ -1916,7 +1941,8 @@ class LabelConverter:
                 if shape["label"] not in self.classes:
                     continue
                 class_id = int(self.classes.index(shape["label"]))
-                track_id = int(shape["group_id"]) if shape["group_id"] else -1
+                group_id = shape.get("group_id")
+                track_id = int(group_id) if group_id not in (None, "") else -1
                 points = self.clamp_points(
                     shape["points"], im_widht, im_height
                 )
@@ -1984,18 +2010,29 @@ class LabelConverter:
 
         label_file_list = os.listdir(input_path)
         label_file_list.sort(
-            key=lambda x: (
-                int(osp.splitext(x.rsplit("-", 1)[-1])[0])
-                if osp.splitext(x.rsplit("-", 1)[-1])[0].isdigit()
-                else 0
+            key=lambda file_name: (
+                self._extract_frame_id(file_name),
+                file_name,
             )
         )
 
         for label_file_name in label_file_list:
-            if not label_file_name.endswith("json"):
+            if not label_file_name.endswith(".json"):
                 continue
             label_file = os.path.join(input_path, label_file_name)
             data = self.read_json(label_file)
+            required_fields = {
+                "imageWidth",
+                "imageHeight",
+                "imagePath",
+                "shapes",
+            }
+            if not required_fields.issubset(data):
+                logger.info(
+                    "Skipping non-frame JSON sidecar during MOTS export: "
+                    f"{label_file_name}"
+                )
+                continue
 
             seg_len += 1
             if im_widht is None:
@@ -2005,12 +2042,7 @@ class LabelConverter:
             if im_ext is None:
                 im_ext = osp.splitext(osp.basename(data["imagePath"]))[-1]
 
-            frame_id = osp.splitext(label_file_name.split("_")[-1])[0]
-            if frame_id.isdigit():
-                frame_id = int(frame_id)
-            else:
-                match = re.search(r"\d+", frame_id)
-                frame_id = int(match.group()) if match else 0
+            frame_id = self._extract_frame_id(label_file_name)
 
             for shape in data["shapes"]:
                 if shape["shape_type"] != "polygon":
@@ -2018,7 +2050,8 @@ class LabelConverter:
                 if shape["label"] not in self.classes:
                     continue
                 class_id = int(self.classes.index(shape["label"]))
-                track_id = int(shape["group_id"]) if shape["group_id"] else -1
+                group_id = shape.get("group_id")
+                track_id = int(group_id) if group_id not in (None, "") else -1
                 points = self.clamp_points(
                     shape["points"], im_widht, im_height
                 )

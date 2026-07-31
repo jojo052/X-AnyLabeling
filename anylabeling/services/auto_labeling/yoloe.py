@@ -14,6 +14,7 @@ from .model import Model
 from .trackers import BOTSORT, BYTETracker, TRACKTRACK
 from .types import AutoLabelingResult
 from .utils import xyxy2xywh
+from .video_tracking import VideoDetection
 
 try:
     import torch
@@ -121,6 +122,7 @@ class YOLOE(Model):
         self._current_text_prompt = None
         self._prompt_free_initialized = False
         self._active_tracker_context = None
+        self._invalid_bbox_warning_count = 0
 
         # Model configuration
         input_width = self.config.get("input_width", 640)
@@ -442,6 +444,78 @@ class YOLOE(Model):
         if not texts:
             raise ValueError("text_prompt must contain at least one class")
         return texts
+
+    def predict_detections(
+        self, image: Image.Image | np.ndarray, text_prompt: str
+    ) -> list[VideoDetection]:
+        """Return raw YOLOE observations without assigning temporal IDs.
+
+        This API is used by the YOLOE and SAM 2 scheduler. Persistent identity
+        is assigned after detector observations are compared with propagated
+        SAM masks, so detector result ordering cannot change ``group_id``.
+
+        Args:
+            image (Image.Image | np.ndarray): Current RGB video frame.
+            text_prompt (str): Dot- or comma-separated class vocabulary.
+
+        Returns:
+            list[VideoDetection]: Boxes, labels, scores, class IDs, and masks.
+        """
+        texts = self._parse_text_prompt(text_prompt)
+        model = self._get_text_model(texts)
+        results = model.predict(
+            source=image,
+            imgsz=self.input_shape,
+            conf=self.conf_thres,
+            iou=self.iou_thres,
+            verbose=False,
+        )
+        if not results:
+            return []
+        detections = sv.Detections.from_ultralytics(results[0])
+        if detections.xyxy is None or len(detections.xyxy) == 0:
+            return []
+
+        class_names = detections["class_name"]
+        class_ids = detections.class_id
+        confidences = detections.confidence
+        masks = detections.mask
+        observations: list[VideoDetection] = []
+        for index, bbox in enumerate(detections.xyxy):
+            bbox_array = np.asarray(bbox, dtype=np.float64).reshape(-1)
+            if (
+                bbox_array.size != 4
+                or not np.isfinite(bbox_array).all()
+                or bbox_array[2] <= bbox_array[0]
+                or bbox_array[3] <= bbox_array[1]
+            ):
+                warning_count = getattr(self, "_invalid_bbox_warning_count", 0)
+                if warning_count < 5:
+                    logger.warning(
+                        "Skipping invalid YOLOE detection box at index "
+                        f"{index}: {bbox_array.tolist()}"
+                    )
+                self._invalid_bbox_warning_count = warning_count + 1
+                continue
+            class_id = (
+                int(class_ids[index]) if class_ids is not None else index
+            )
+            confidence = (
+                float(confidences[index]) if confidences is not None else 1.0
+            )
+            mask = None
+            if masks is not None:
+                mask = np.asarray(masks[index], dtype=bool)
+            observations.append(
+                VideoDetection(
+                    bbox=bbox_array,
+                    label=str(class_names[index]),
+                    score=confidence,
+                    class_id=class_id,
+                    mask=mask,
+                )
+            )
+        return observations
 
     def predict_shapes(self, image, image_path=None, text_prompt=None):
         """Predict shapes from image using different prompting modes"""

@@ -6791,6 +6791,10 @@ class LabelingWidget(LabelDialog):
             self.other_data["description"] = description
             self.shape_text_edit.setDisabled(False)
 
+        metadata = getattr(auto_labeling_result, "metadata", {}) or {}
+        if metadata:
+            self.other_data["autoLabeling"] = dict(metadata)
+
         self.set_dirty()
 
     def clear_auto_labeling_marks(self):

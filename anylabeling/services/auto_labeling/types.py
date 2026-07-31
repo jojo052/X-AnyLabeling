@@ -11,7 +11,14 @@ class DownloadCancelledError(Exception):
 
 
 class AutoLabelingResult:
-    def __init__(self, shapes, replace=True, description="", image_path=None):
+    def __init__(
+        self,
+        shapes,
+        replace=True,
+        description="",
+        image_path=None,
+        metadata=None,
+    ):
         """Initialize AutoLabelingResult
 
         Args:
@@ -22,12 +29,15 @@ class AutoLabelingResult:
             Defaults to "".
             image_path (str, optional): Source image path used for
             prediction. Defaults to None.
+            metadata (dict, optional): JSON-compatible model and quality
+            metadata. Defaults to an empty dictionary.
         """
 
         self.shapes = shapes
         self.replace = replace
         self.description = description
         self.image_path = image_path
+        self.metadata = metadata or {}
 
 
 class AutoLabelingMode:
