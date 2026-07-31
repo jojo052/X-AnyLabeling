@@ -196,3 +196,132 @@ export.
 The model resets its temporal state when the prompt, frame directory, or frame
 order changes. Existing frame-independent YOLOE configurations remain
 unchanged.
+
+### Occlusion Safeguards and Identity Recovery
+
+The video scheduler applies two bounded rule sets to labels listed in
+`propagation_guard_labels`:
+
+- A propagated mask is rejected before it updates track geometry when its area
+  or center movement exceeds the detector-confirmed bounds. The same frame
+  triggers YOLOE redetection. A compatible detection refreshes SAM 2 memory
+  with the existing `group_id`.
+- A track that remains missing beyond `max_lost_frames` enters a retired-track
+  pool. A later detection can recover the old `group_id` when its label, motion
+  distance, area ratio, and elapsed time pass the configured gates. Retired
+  identities expire after `retired_track_ttl` frames.
+
+Occluder-overlap checks are available for guarded masks contained inside a
+person or another configured occluder. The default overlap threshold is `1.0`,
+which leaves this optional signal disabled until it is tuned for the target
+video domain.
+
+These rules keep detector-confirmed geometry separate from rejected SAM 2
+observations. An occluded object may have no visible annotation on intermediate
+frames while its identity remains eligible for recovery.
+
+### Reproducible CLI Run
+
+Use the included script to extract a consecutive clip, run the composite
+model, save editable X-AnyLabeling JSON files, and summarize identity events:
+
+```bash
+python examples/grounding/yoloe/run_yoloe_sam2_video.py \
+  --video /path/to/input.mp4 \
+  --output /path/to/output-run \
+  --yoloe-model /path/to/yoloe-11s-seg.pt \
+  --yoloe-pf-model /path/to/yoloe-11s-seg-pf.pt \
+  --embedding-model /path/to/mobileclip_blt.pt \
+  --sam2-model /path/to/sam2_hiera_tiny.pt \
+  --prompt 'person.ball' \
+  --redetect-interval 15 \
+  --conf 0.25 \
+  --max-frames 300
+```
+
+The CLI uses a `640 × 640` YOLOE input and confidence `0.25` by default. Both
+values can be changed explicitly with `--input-size` and `--conf`. SAM 2 still
+receives the original extracted frame.
+
+The output contains:
+
+```text
+frames/                              extracted sequential frames
+labels/frame_XXXXXX.json             editable X-AnyLabeling annotations
+labels/xanylabeling_review_queue.json
+summary.json                         sources, events, tracks, gaps, and speed
+```
+
+`summary.json` includes the exact `occlusion_recovery_config`, together with
+`source_counts` and `event_counts`. A same-frame drift repair contributes
+`yoloe_reinitialized_sam2` to `source_counts`. Recovery from the retired pool
+contributes `yoloe_reactivated_sam2`. Rejected propagation and track-break
+signals are counted by event type and are also available with per-frame
+metrics in the saved annotation metadata.
+
+### Occlusion Evaluation Protocol
+
+Prepare a consecutive clip with manually confirmed occlusion intervals. For
+each event, record the guarded object's `group_id` on the last reliable frame
+before occlusion and on the first reliable frame after reappearance. Count the
+event as an identity recovery when both values match.
+
+Store one video's reviewed events in one JSONL file. The loader also accepts
+pretty-printed JSON objects separated by whitespace:
+
+```json
+{
+  "event_id": "demo_occ_0001",
+  "video_id": "demo",
+  "last_visible_frame": 120,
+  "first_missing_frame": 121,
+  "reappear_frame": 130,
+  "same_ball": true,
+  "disappear_reason": "person_occlusion",
+  "review_status": "confirmed",
+  "reappear_bbox_index": 0
+}
+```
+
+`reappear_bbox_index` is optional. When present, it is the zero-based index of
+the target among `ball_class_id` boxes in that frame's YOLO detection file.
+`last_visible_bbox_index` provides the same optional disambiguation for the
+pre-occlusion frame. Existing event files sometimes store a global annotation
+index under `reappear_bbox_index`. Values outside the current frame's ball-box
+range remain in the result, use all target boxes as a max-IoU fallback, and are
+reported as `max_iou_fallback_out_of_range`. This makes the ambiguity visible
+instead of treating a global index as a frame-local index.
+
+Run the evaluator after generating prediction JSON files:
+
+```bash
+python examples/grounding/yoloe/evaluate_occlusion_events.py \
+  --events /path/to/demo.jsonl \
+  --predictions /path/to/output-run/labels \
+  --ground-truth /path/to/yolo-labels \
+  --output /path/to/output-run/occlusion_metrics.json
+```
+
+Ground-truth files must use five-column YOLO detection rows:
+`class_id center_x center_y width height`. The evaluator rejects segmentation
+polygon rows because their leading coordinates cannot be interpreted safely as
+a detection box.
+
+Report these measurements together:
+
+- eligible occlusion events;
+- recovered original IDs and identity-recovery rate;
+- newly allocated IDs after reappearance;
+- rejected-propagation and detector-refresh counts;
+- longest missing span inside each recovered track;
+- processing FPS and the exact B/C thresholds used for the run.
+
+The aggregate metrics also count `explicit_index`,
+`max_iou_fallback_missing_index`, `max_iou_fallback_out_of_range`, and
+`no_ground_truth` target-selection outcomes. Report the fallback counts next to
+identity recovery so multi-ball ambiguity remains visible.
+
+Inspect the frame JSON files and review queue for every failed event. The
+aggregate source and event counters confirm that recovery paths executed, but
+they do not identify a correct recovery without the manually confirmed
+before-and-after identity comparison.

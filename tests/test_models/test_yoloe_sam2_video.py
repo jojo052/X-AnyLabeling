@@ -2,6 +2,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 from PIL import Image
 
 pytest.importorskip("lap")
@@ -185,6 +186,17 @@ def test_annotation_conversion_preserves_identity_and_review_metadata() -> (
 
     metadata = model._annotation_metadata(annotation)
     assert metadata["frame_index"] == 4
+    assert metadata["sources"] == {9: "sam2_propagation"}
+    assert metadata["events"] == [
+        {
+            "type": QUALITY_MODEL_DISAGREEMENT,
+            "start_frame": 4,
+            "end_frame": 4,
+            "track_id": 9,
+            "severity": 0.8,
+            "metrics": {},
+        }
+    ]
     assert metadata["review_required"] is True
     assert metadata["review_reasons"] == [QUALITY_MODEL_DISAGREEMENT]
 
@@ -201,3 +213,22 @@ def test_reset_tracker_clears_both_backends_and_sequence_paths() -> None:
     assert model.detector.reset_count == 1
     assert model._sequence_directory is None
     assert model._last_filename is None
+
+
+def test_bc_config_keeps_generic_detector_defaults() -> None:
+    """Expose B/C recovery controls without basketball experiment settings."""
+    config_path = (
+        Path(__file__).parents[2]
+        / "anylabeling/configs/auto_labeling"
+        / "yoloe_11s_sam2_tiny_video.yaml"
+    )
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+
+    assert config["input_height"] == 640
+    assert config["input_width"] == 640
+    assert config["conf_threshold"] == pytest.approx(0.25)
+    assert config["class_conf_thresholds"] == {}
+    assert config["propagation_guard_labels"] == ["ball", "basketball"]
+    assert config["propagation_occluder_labels"] == ["person", "player"]
+    assert config["propagation_max_occluder_overlap"] == pytest.approx(1.0)
+    assert config["retired_track_ttl"] == 150

@@ -195,6 +195,44 @@ class YOLOESAM2Video(Model):
             drift_patience=int(self.config.get("drift_patience", 1)),
             max_lost_frames=int(self.config.get("max_lost_frames", 10)),
             mask_threshold=float(self.config.get("sam2_mask_threshold", 0.0)),
+            propagation_guard_labels=tuple(
+                self.config.get(
+                    "propagation_guard_labels", ["ball", "basketball"]
+                )
+            ),
+            propagation_max_area_ratio=float(
+                self.config.get("propagation_max_area_ratio", 6.0)
+            ),
+            propagation_max_center_jump=float(
+                self.config.get("propagation_max_center_jump", 5.0)
+            ),
+            propagation_occluder_labels=tuple(
+                self.config.get(
+                    "propagation_occluder_labels", ["person", "player"]
+                )
+            ),
+            propagation_max_occluder_overlap=float(
+                self.config.get("propagation_max_occluder_overlap", 1.0)
+            ),
+            propagation_occluder_check_interval=int(
+                self.config.get("propagation_occluder_check_interval", 3)
+            ),
+            retired_track_ttl=int(self.config.get("retired_track_ttl", 150)),
+            reactivation_center_threshold=float(
+                self.config.get("reactivation_center_threshold", 3.0)
+            ),
+            reactivation_center_growth=float(
+                self.config.get("reactivation_center_growth", 0.06)
+            ),
+            reactivation_max_center_threshold=float(
+                self.config.get("reactivation_max_center_threshold", 12.0)
+            ),
+            reactivation_max_area_ratio=float(
+                self.config.get("reactivation_max_area_ratio", 4.0)
+            ),
+            reactivation_time_penalty=float(
+                self.config.get("reactivation_time_penalty", 0.50)
+            ),
             duplicate_mask_iou_threshold=float(
                 self.config.get("duplicate_mask_iou_threshold", 0.92)
             ),
@@ -511,6 +549,18 @@ class YOLOESAM2Video(Model):
             "sequence_id": self.scheduler.sequence_id,
             "frame_index": annotation.frame_index,
             "keyframe": annotation.keyframe,
+            "sources": dict(annotation.sources),
+            "events": [
+                {
+                    "type": event.event_type,
+                    "start_frame": event.start_frame,
+                    "end_frame": event.end_frame,
+                    "track_id": event.track_id,
+                    "severity": event.severity,
+                    "metrics": event.metrics,
+                }
+                for event in annotation.events
+            ],
             "review_required": bool(reasons),
             "review_reasons": reasons,
             "review_queue": self.scheduler.review_queue(),
