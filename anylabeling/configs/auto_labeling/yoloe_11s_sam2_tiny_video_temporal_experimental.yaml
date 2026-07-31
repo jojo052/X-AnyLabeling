@@ -1,0 +1,65 @@
+type: yoloe_sam2_video
+name: yoloe_11s_sam2_tiny_video_temporal_experimental-r20260731
+provider: THU + Meta + Experimental Temporal Ball
+display_name: YOLOE-11-S 1280 + SAM 2 Video + Temporal Ball (Experimental)
+model_path: https://github.com/CVHub520/X-AnyLabeling/releases/download/v3.0.0/yoloe-11s-seg.pt
+model_pf_path: https://github.com/CVHub520/X-AnyLabeling/releases/download/v3.0.0/yoloe-11s-seg-pf.pt
+embedding_model_path: https://github.com/CVHub520/X-AnyLabeling/releases/download/v3.0.0/mobileclip_blt.pt
+sam2_model_cfg: sam2_hiera_t.yaml
+sam2_model_path: https://dl.fbaipublicfiles.com/segment_anything_2/072824/sam2_hiera_tiny.pt
+device_type: cuda
+sam2_apply_postprocessing: false
+input_height: 1280
+input_width: 1280
+iou_threshold: 0.70
+conf_threshold: 0.10
+class_conf_thresholds:
+  person: 0.25
+  basketball: 0.10
+  basketball hoop: 0.20
+max_det: 1000
+redetect_interval: 15
+association_iou_threshold: 0.30
+association_center_threshold: 1.50
+class_mismatch_iou_threshold: 0.70
+reinitialize_iou_threshold: 0.50
+reinitialize_mask_iou_threshold: 0.50
+reinitialize_cooldown: 3
+drift_patience: 1
+max_lost_frames: 10
+propagation_guard_labels:
+  - ball
+  - basketball
+propagation_max_area_ratio: 6.0
+propagation_max_center_jump: 5.0
+propagation_occluder_labels:
+  - person
+  - player
+propagation_max_occluder_overlap: 1.0
+propagation_occluder_check_interval: 3
+retired_track_ttl: 150
+reactivation_center_threshold: 3.0
+reactivation_center_growth: 0.06
+reactivation_max_center_threshold: 12.0
+reactivation_max_area_ratio: 4.0
+reactivation_time_penalty: 0.50
+supplemental_nms_iou_threshold: 0.50
+duplicate_mask_iou_threshold: 0.92
+duplicate_bbox_iou_threshold: 0.95
+cross_class_duplicate_iou_threshold: 0.98
+sam2_mask_threshold: 0.0
+min_temporal_bbox_iou: 0.10
+min_temporal_mask_iou: 0.10
+max_area_ratio: 3.0
+max_center_jump: 2.0
+class_jitter_window: 4
+class_jitter_changes: 1
+min_model_bbox_iou: 0.50
+min_model_mask_iou: 0.50
+review_merge_gap: 3
+mask_fineness: 0.001
+temporal_ball_enabled: false
+temporal_ball_model_path: ""
+temporal_ball_conf_threshold: 0.25
+temporal_ball_label: basketball
+temporal_ball_class_id: 1

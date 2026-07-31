@@ -74,6 +74,8 @@ class VideoSchedulerConfig:
             retired-track matching.
         reactivation_time_penalty (float): Cost applied as a retired track
             approaches expiry.
+        supplemental_nms_iou_threshold (float): Same-class overlap above
+            which a YOLOE observation suppresses a supplemental candidate.
     """
 
     detection_interval: int = 15
@@ -98,6 +100,7 @@ class VideoSchedulerConfig:
     reactivation_max_center_threshold: float = 12.0
     reactivation_max_area_ratio: float = 4.0
     reactivation_time_penalty: float = 0.50
+    supplemental_nms_iou_threshold: float = 0.50
     duplicate_mask_iou_threshold: float = 0.92
     duplicate_bbox_iou_threshold: float = 0.95
     cross_class_duplicate_iou_threshold: float = 0.98
@@ -115,6 +118,7 @@ class VideoSchedulerConfig:
             "class_mismatch_iou_threshold",
             "reinitialize_iou_threshold",
             "reinitialize_mask_iou_threshold",
+            "supplemental_nms_iou_threshold",
             "duplicate_mask_iou_threshold",
             "duplicate_bbox_iou_threshold",
             "cross_class_duplicate_iou_threshold",
@@ -307,6 +311,7 @@ class YOLOESAM2Scheduler:
         frame: np.ndarray,
         frame_index: int,
         force_detect: bool = False,
+        supplemental_detections: Optional[list[VideoDetection]] = None,
     ) -> VideoFrameAnnotation:
         """Process one sequential video frame.
 
@@ -314,6 +319,9 @@ class YOLOESAM2Scheduler:
             frame (np.ndarray): Current RGB frame.
             frame_index (int): Zero-based sequence position.
             force_detect (bool): Run YOLOE regardless of interval.
+            supplemental_detections (Optional[list[VideoDetection]]):
+                Per-frame candidates from an auxiliary temporal detector.
+                These candidates do not make the frame a YOLOE keyframe.
 
         Returns:
             VideoFrameAnnotation: Final observations and review state.
@@ -348,22 +356,29 @@ class YOLOESAM2Scheduler:
             if bool(metrics.get("reject_before_detection")):
                 propagated.pop(self.tracks[track_id].sam_object_id, None)
 
-        keyframe = (
+        yoloe_keyframe = (
             first_frame
             or force_detect
             or self._force_redetect
             or bool(guarded_track_ids)
             or frame_index % self.config.detection_interval == 0
         )
-        detections = (
-            list(self.detector(frame, self.text_prompt)) if keyframe else []
+        yoloe_detections = (
+            list(self.detector(frame, self.text_prompt))
+            if yoloe_keyframe
+            else []
         )
+        supplemental = self._suppress_overlapping_supplemental(
+            yoloe_detections,
+            supplemental_detections or [],
+        )
+        detections = [*yoloe_detections, *supplemental]
         observations, sources, detector_matches, frame_events = (
             self._reconcile_frame(
                 frame_index,
                 propagated,
                 detections,
-                keyframe,
+                yoloe_keyframe,
                 rejection_metrics,
             )
         )
@@ -379,7 +394,7 @@ class YOLOESAM2Scheduler:
             frame_index=frame_index,
             observations=observations,
             sources=sources,
-            keyframe=keyframe,
+            keyframe=yoloe_keyframe,
             events=frame_events,
             review_segments=list(self.quality.review_segments),
         )
@@ -395,6 +410,34 @@ class YOLOESAM2Scheduler:
         self.retired_tracks = {}
         self.quality = SequenceState(thresholds=self.quality_thresholds)
         self._force_redetect = False
+
+    def _suppress_overlapping_supplemental(
+        self,
+        yoloe_detections: Sequence[VideoDetection],
+        supplemental_detections: Sequence[VideoDetection],
+    ) -> list[VideoDetection]:
+        """Prefer YOLOE when an auxiliary candidate covers the same object.
+
+        Args:
+            yoloe_detections (Sequence[VideoDetection]): Current YOLOE output.
+            supplemental_detections (Sequence[VideoDetection]): Auxiliary
+                candidates for the same frame.
+
+        Returns:
+            list[VideoDetection]: Supplemental candidates that are spatially
+            distinct from same-class YOLOE observations.
+        """
+        threshold = self.config.supplemental_nms_iou_threshold
+        retained: list[VideoDetection] = []
+        for candidate in supplemental_detections:
+            overlaps_yoloe = any(
+                candidate.label == detection.label
+                and bbox_iou(candidate.bbox, detection.bbox) >= threshold
+                for detection in yoloe_detections
+            )
+            if not overlaps_yoloe:
+                retained.append(candidate)
+        return retained
 
     def review_queue(self) -> list[dict[str, object]]:
         """Serialize the merged human-review queue.
@@ -460,18 +503,45 @@ class YOLOESAM2Scheduler:
         self._expire_retired_tracks(frame_index)
         observations = self._observations_from_masks(propagated)
         sources = {track_id: "sam2_propagation" for track_id in observations}
-        matches, _unmatched_tracks, unmatched_detections = self._associate(
+        yoloe_detection_indices = [
+            index
+            for index, detection in enumerate(detections)
+            if detection.source == "yoloe"
+        ]
+        supplemental_detection_indices = [
+            index
+            for index, detection in enumerate(detections)
+            if detection.source != "yoloe"
+        ]
+        yoloe_matches, unmatched_tracks, unmatched_yoloe = self._associate(
             detections,
             observations,
             frame_index=frame_index,
             recovery_track_ids=set(rejection_metrics or {}),
+            detection_indices=yoloe_detection_indices,
         )
+        supplemental_matches, _unmatched_tracks, unmatched_supplemental = (
+            self._associate(
+                detections,
+                observations,
+                frame_index=frame_index,
+                recovery_track_ids=set(rejection_metrics or {}),
+                track_ids=unmatched_tracks,
+                detection_indices=supplemental_detection_indices,
+            )
+        )
+        matches = [*yoloe_matches, *supplemental_matches]
+        unmatched_detections = [*unmatched_yoloe, *unmatched_supplemental]
         detector_matches: dict[int, VideoDetection] = {}
         events: list[QualityEvent] = []
         refresh_track_ids: set[int] = set()
         reactivated_track_ids: set[int] = set()
         suppressed_track_ids: set[int] = set()
-        matched_track_ids = {track_id for track_id, _ in matches}
+        yoloe_confirmed_track_ids = {
+            track_id
+            for track_id, detection_index in matches
+            if detections[detection_index].source == "yoloe"
+        }
 
         for track_id, detection_index in matches:
             detection = detections[detection_index]
@@ -482,7 +552,8 @@ class YOLOESAM2Scheduler:
                 .get(track_id, {})
                 .get("reject_before_detection")
             )
-            track.detector_score = detection.score
+            if detection.source == "yoloe":
+                track.detector_score = detection.score
             spatial_reference = observations.get(track_id)
             if detection.label != track.label:
                 events.append(
@@ -533,18 +604,23 @@ class YOLOESAM2Scheduler:
                 observations[track_id] = self._canonical_detection(
                     track, detection
                 )
-                sources[track_id] = "yoloe_detection_pending_sam2_refresh"
+                sources[track_id] = (
+                    f"{detection.source}_detection_pending_sam2_refresh"
+                )
                 track.last_reinitialize_frame = frame_index
                 track.drift_count = 0
             elif track_id not in observations:
                 observations[track_id] = self._canonical_detection(
                     track, detection
                 )
-                sources[track_id] = "yoloe_detection"
-            self._update_reliable_observation(track, detection, frame_index)
+                sources[track_id] = f"{detection.source}_detection"
+            if detection.source == "yoloe":
+                self._update_reliable_observation(
+                    track, detection, frame_index
+                )
 
         for track_id, metrics in (rejection_metrics or {}).items():
-            detector_confirmed = track_id in matched_track_ids
+            detector_confirmed = track_id in yoloe_confirmed_track_ids
             overlap_suspected = bool(
                 metrics.get("requires_detector_confirmation")
             )
@@ -572,9 +648,25 @@ class YOLOESAM2Scheduler:
                 )
             )
 
-        reactivated_matches, unmatched_detections = self._reactivate_tracks(
-            frame_index, detections, unmatched_detections
+        yoloe_reactivations, unmatched_yoloe = self._reactivate_tracks(
+            frame_index,
+            detections,
+            unmatched_yoloe,
         )
+        claimed_retired_ids = {track_id for track_id, _ in yoloe_reactivations}
+        supplemental_reactivations, unmatched_supplemental = (
+            self._reactivate_tracks(
+                frame_index,
+                detections,
+                unmatched_supplemental,
+                excluded_track_ids=claimed_retired_ids,
+            )
+        )
+        reactivated_matches = [
+            *yoloe_reactivations,
+            *supplemental_reactivations,
+        ]
+        unmatched_detections = [*unmatched_yoloe, *unmatched_supplemental]
         for track_id, detection_index in reactivated_matches:
             detection = detections[detection_index]
             retired = self.retired_tracks.pop(track_id)
@@ -583,14 +675,20 @@ class YOLOESAM2Scheduler:
             track.lost_frames = 0
             track.drift_count = 0
             track.break_reported = False
-            track.detector_score = detection.score
+            if detection.source == "yoloe":
+                track.detector_score = detection.score
             track.last_reinitialize_frame = frame_index
-            self._update_reliable_observation(track, detection, frame_index)
+            if detection.source == "yoloe":
+                self._update_reliable_observation(
+                    track, detection, frame_index
+                )
             detector_matches[track_id] = detection
             observations[track_id] = self._canonical_detection(
                 track, detection
             )
-            sources[track_id] = "yoloe_reactivation_pending_sam2_refresh"
+            sources[track_id] = (
+                f"{detection.source}_reactivation_pending_sam2_refresh"
+            )
             refresh_track_ids.add(track_id)
             reactivated_track_ids.add(track_id)
 
@@ -599,6 +697,7 @@ class YOLOESAM2Scheduler:
             detection = detections[detection_index]
             track_id = self.quality.allocate_track_id()
             sam_object_id = track_id
+            yoloe_observation = detection.source == "yoloe"
             runtime = RuntimeTrack(
                 track_id=track_id,
                 sam_object_id=sam_object_id,
@@ -612,9 +711,11 @@ class YOLOESAM2Scheduler:
                     else None
                 ),
                 last_seen_frame=frame_index,
-                last_detector_frame=frame_index,
-                last_reliable_bbox=detection.bbox.copy(),
-                last_reliable_frame=frame_index,
+                last_detector_frame=frame_index if yoloe_observation else -1,
+                last_reliable_bbox=(
+                    detection.bbox.copy() if yoloe_observation else None
+                ),
+                last_reliable_frame=frame_index if yoloe_observation else -1,
             )
             self.tracks[track_id] = runtime
             detector_matches[track_id] = detection
@@ -634,7 +735,7 @@ class YOLOESAM2Scheduler:
                 if observation is None:
                     observation = detection
                 observations[track_id] = observation
-                sources[track_id] = "yoloe_new_sam2_object"
+                sources[track_id] = f"{detection.source}_new_sam2_object"
         elif new_tracks or refresh_track_ids:
             seed_boxes: dict[int, np.ndarray] = {}
             for track_id, track in self.tracks.items():
@@ -666,13 +767,17 @@ class YOLOESAM2Scheduler:
                 elif track_id in new_track_ids:
                     observations[track_id] = detector_matches[track_id]
                 if track_id in new_track_ids:
-                    sources[track_id] = "yoloe_new_sam2_object"
-                elif track_id in refresh_track_ids:
                     sources[track_id] = (
-                        "yoloe_reactivated_sam2"
-                        if track_id in reactivated_track_ids
-                        else "yoloe_reinitialized_sam2"
+                        f"{detector_matches[track_id].source}_new_sam2_object"
                     )
+                elif track_id in refresh_track_ids:
+                    detection_source = detector_matches[track_id].source
+                    action = (
+                        "reactivated"
+                        if track_id in reactivated_track_ids
+                        else "reinitialized"
+                    )
+                    sources[track_id] = f"{detection_source}_{action}_sam2"
                 elif track_id in observations:
                     sources[track_id] = (
                         "sam2_reseeded_for_new_object"
@@ -867,6 +972,7 @@ class YOLOESAM2Scheduler:
         frame_index: int,
         detections: list[VideoDetection],
         detection_indices: list[int],
+        excluded_track_ids: Optional[set[int]] = None,
     ) -> tuple[list[tuple[int, int]], list[int]]:
         """Match unmatched detections to recently retired identities.
 
@@ -875,12 +981,19 @@ class YOLOESAM2Scheduler:
             detections (list[VideoDetection]): Current detector observations.
             detection_indices (list[int]): Detection indices not claimed by
                 active tracks.
+            excluded_track_ids (Optional[set[int]]): Retired IDs already
+                claimed by a higher-priority detector source.
 
         Returns:
             tuple: Reactivated track-to-detection matches and remaining
             unmatched detection indices.
         """
-        track_ids = sorted(self.retired_tracks)
+        excluded_track_ids = excluded_track_ids or set()
+        track_ids = sorted(
+            track_id
+            for track_id in self.retired_tracks
+            if track_id not in excluded_track_ids
+        )
         if not track_ids or not detection_indices:
             return [], detection_indices
         invalid_cost = 1_000_000.0
@@ -1138,6 +1251,8 @@ class YOLOESAM2Scheduler:
         propagated: dict[int, VideoDetection],
         frame_index: Optional[int] = None,
         recovery_track_ids: Optional[set[int]] = None,
+        track_ids: Optional[Sequence[int]] = None,
+        detection_indices: Optional[Sequence[int]] = None,
     ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
         """Perform deterministic one-to-one detection-to-track matching.
 
@@ -1147,18 +1262,39 @@ class YOLOESAM2Scheduler:
             frame_index (Optional[int]): Current frame for motion prediction.
             recovery_track_ids (Optional[set[int]]): Active identities whose
                 propagated masks were rejected on this frame.
+            track_ids (Optional[Sequence[int]]): Candidate stable IDs. All
+                active tracks are used when omitted.
+            detection_indices (Optional[Sequence[int]]): Candidate indices
+                into ``detections``. All detections are used when omitted.
 
         Returns:
             tuple: Accepted matches, unmatched track IDs, and unmatched
             detection indices.
         """
-        track_ids = sorted(self.tracks)
+        candidate_track_ids = sorted(
+            self.tracks if track_ids is None else track_ids
+        )
+        candidate_detection_indices = list(
+            range(len(detections))
+            if detection_indices is None
+            else detection_indices
+        )
         recovery_track_ids = recovery_track_ids or set()
-        if not track_ids or not detections:
-            return [], track_ids, list(range(len(detections)))
+        if not candidate_track_ids or not candidate_detection_indices:
+            return (
+                [],
+                candidate_track_ids,
+                candidate_detection_indices,
+            )
         invalid_cost = 1_000_000.0
-        costs = np.full((len(track_ids), len(detections)), invalid_cost)
-        for row, track_id in enumerate(track_ids):
+        costs = np.full(
+            (
+                len(candidate_track_ids),
+                len(candidate_detection_indices),
+            ),
+            invalid_cost,
+        )
+        for row, track_id in enumerate(candidate_track_ids):
             track = self.tracks[track_id]
             reference = propagated.get(track_id)
             if track_id in recovery_track_ids and frame_index is not None:
@@ -1173,7 +1309,10 @@ class YOLOESAM2Scheduler:
                 )
             if reference_bbox is None:
                 continue
-            for column, detection in enumerate(detections):
+            for column, detection_index in enumerate(
+                candidate_detection_indices
+            ):
+                detection = detections[detection_index]
                 overlap = bbox_iou(reference_bbox, detection.bbox)
                 center_jump = normalized_center_jump(
                     reference_bbox, detection.bbox
@@ -1218,20 +1357,21 @@ class YOLOESAM2Scheduler:
         for row, column in zip(rows.tolist(), columns.tolist()):
             if costs[row, column] >= invalid_cost:
                 continue
-            track_id = track_ids[row]
-            matches.append((track_id, column))
+            track_id = candidate_track_ids[row]
+            detection_index = candidate_detection_indices[column]
+            matches.append((track_id, detection_index))
             used_tracks.add(track_id)
-            used_detections.add(column)
+            used_detections.add(detection_index)
         return (
             matches,
             [
                 track_id
-                for track_id in track_ids
+                for track_id in candidate_track_ids
                 if track_id not in used_tracks
             ],
             [
                 index
-                for index in range(len(detections))
+                for index in candidate_detection_indices
                 if index not in used_detections
             ],
         )
@@ -1285,7 +1425,8 @@ class YOLOESAM2Scheduler:
         Args:
             frame_index (int): Current sequence frame.
             observations (dict[int, VideoDetection]): Final observations.
-            detector_matches (dict[int, VideoDetection]): YOLOE peers.
+            detector_matches (dict[int, VideoDetection]): Independent model
+                peers, retaining each observation's source name.
 
         Returns:
             list[QualityEvent]: New automatically detected quality problems.
@@ -1302,7 +1443,8 @@ class YOLOESAM2Scheduler:
                 continue
             alternatives = None
             if track_id in detector_matches:
-                alternatives = {"yoloe": detector_matches[track_id]}
+                peer = detector_matches[track_id]
+                alternatives = {peer.source: peer}
             events.extend(
                 self.quality.update_track(
                     track_id,
@@ -1360,6 +1502,7 @@ class YOLOESAM2Scheduler:
             score=float(track.detector_score),
             class_id=track.class_id,
             mask=mask,
+            source="sam2",
         )
 
     @staticmethod
@@ -1383,6 +1526,7 @@ class YOLOESAM2Scheduler:
             mask=(
                 detection.mask.copy() if detection.mask is not None else None
             ),
+            source=detection.source,
         )
 
     def _binary_masks(self, logits_by_id: object) -> dict[int, np.ndarray]:

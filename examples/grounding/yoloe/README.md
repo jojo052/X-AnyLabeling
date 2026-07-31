@@ -325,3 +325,140 @@ Inspect the frame JSON files and review queue for every failed event. The
 aggregate source and event counters confirm that recovery paths executed, but
 they do not identify a correct recovery without the manually confirmed
 before-and-after identity comparison.
+
+### Experimental Temporal Basketball Workflow
+
+The temporal basketball branch is an optional experiment layered on the
+YOLOE, SAM 2, and B/C identity-recovery pipeline. The built-in generic
+`YOLOE-11-S + SAM 2 Video (Tiny)` configuration remains at a `640 × 640` YOLOE
+input and confidence `0.25`.
+
+Use
+`yoloe_11s_sam2_tiny_video_temporal_experimental.yaml` for the basketball
+experiment. It uses a `1280 × 1280` YOLOE input, confidence `0.10`, and
+class-specific thresholds. Its temporal branch remains disabled until a
+trained checkpoint path is supplied. This separate configuration keeps the
+generic GUI behavior unchanged.
+
+For GUI testing, copy the experimental YAML outside the source tree, set
+`temporal_ball_enabled: true`, set `temporal_ball_model_path` to `best.pt`, and
+load the copy through `AI → Load Custom Model`. Keeping the checked-in path
+empty prevents a local checkpoint path from leaking into a commit.
+
+The two input sizes serve different models:
+
+- YOLOE receives the full frame resized with letterboxing to `1280 × 1280` in
+  the experimental run.
+- The temporal model decodes five causal frames at its checkpoint's training
+  size, `224 × 224` by default.
+- SAM 2 receives the extracted frame at its original resolution.
+
+Copy `temporal_ball_manifest.example.json` and replace its relative paths.
+Assign complete videos to `train` or `validation`. The trainer rejects a video
+path used in both splits and rejects duplicate sequence IDs. Adjacent windows
+from one video therefore stay on one side of evaluation.
+
+The temporal target loader applies these supervision rules:
+
+- one unambiguous basketball box supervises a visible frame;
+- a manually confirmed JSONL interval supervises `person_occlusion` or
+  `out_of_frame`;
+- a missing label without a reviewed event is ignored;
+- a frame containing multiple basketball boxes is ignored by the current
+  temporal trainer. Endpoint box indices remain available to the occlusion
+  evaluator and are not interpreted as temporal-training selections.
+
+Ignored target frames can still provide visual context to a neighboring
+causal window. They do not contribute heatmap, box, visibility, or evaluation
+losses.
+
+Train a small model after preparing at least one whole training video and one
+whole validation video:
+
+```bash
+python examples/grounding/yoloe/train_temporal_ball.py \
+  --manifest /path/to/temporal_ball_manifest.json \
+  --output /path/to/temporal-small \
+  --scale small \
+  --window-size 5 \
+  --image-size 224 \
+  --epochs 10 \
+  --batch-size 16 \
+  --device cuda \
+  --seed 7
+```
+
+The best validation epoch is saved as `best.pt`. This checkpoint is an
+inference artifact. It contains the architecture config, model `state_dict`,
+parameter count, and experiment metadata such as scale, seed, and best epoch.
+The metadata also records the manifest SHA-256, Git revision when available,
+and the training hyperparameters used for that run.
+It does not contain optimizer state, gradient scaler state, random-number
+state, or the complete training history, so training cannot resume from it.
+`summary.json` retains the epoch history and marks the checkpoint as
+`inference_only`.
+
+Run the trained checkpoint through the full 1280 YOLOE video pipeline:
+
+```bash
+python examples/grounding/yoloe/run_yoloe_sam2_video.py \
+  --video /path/to/010.mp4 \
+  --output /path/to/010-temporal-run \
+  --yoloe-model /path/to/yoloe-11s-seg.pt \
+  --yoloe-pf-model /path/to/yoloe-11s-seg-pf.pt \
+  --embedding-model /path/to/mobileclip_blt.pt \
+  --sam2-model /path/to/sam2_hiera_tiny.pt \
+  --prompt 'person.basketball.basketball hoop' \
+  --input-size 1280 \
+  --conf 0.10 \
+  --temporal-ball-model /path/to/temporal-small/best.pt \
+  --temporal-ball-conf 0.25 \
+  --temporal-ball-label basketball \
+  --temporal-ball-class-id 1 \
+  --max-frames 300
+```
+
+Then evaluate the manually reviewed disappearance and reappearance events:
+
+```bash
+python examples/grounding/yoloe/evaluate_occlusion_events.py \
+  --events /path/to/010.jsonl \
+  --predictions /path/to/010-temporal-run/labels \
+  --ground-truth /path/to/010/labels \
+  --output /path/to/010-temporal-run/occlusion_metrics.json
+```
+
+Run the finite-capacity and optimization-budget grid with repeated seeds:
+
+```bash
+python examples/grounding/yoloe/run_temporal_ball_scaling.py \
+  --manifest /path/to/temporal_ball_manifest.json \
+  --output /path/to/temporal-scaling \
+  --scales tiny small base \
+  --optimization-budgets 500 1000 2000 \
+  --seeds 7 17 29 \
+  --epochs 10 \
+  --device cuda
+```
+
+An optimization budget is the number of samples drawn with replacement per
+epoch. Increasing it also increases gradient updates. The output reports every
+seed and mean with population standard deviation for each scale and budget.
+These measurements form a finite-data capacity study tied to this dataset,
+split, objective, and training budget. A plateau or reversal does not establish
+a universal scaling law. The validation split currently selects the best epoch
+and compares the grid, so the output is exploratory. Reserve an additional
+untouched test set before reporting a final model comparison.
+
+The experimental model uses a shared CNN and a Transformer over global
+per-frame tokens. The spatial heatmap still comes from the selected frame's CNN
+feature map, and the box head has limited explicit spatial information. This
+implementation validates the data, training, checkpoint, streaming inference,
+and scheduler integration path. Strong high-speed localization gains require a
+larger and cleaner dataset or a later spatiotemporal-token design.
+
+Temporal candidates also depend on the labeled basketball identity. YOLOE
+recall, motion blur, a ball occupying only a few input pixels, and ambiguous
+static basketball objects remain detector limits. Report visible-frame recall,
+false positives, occlusion ID recovery, parameter count, and every supervision
+filter count together with qualitative results.

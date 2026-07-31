@@ -79,6 +79,18 @@ class TestVideoGeometry(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "range"):
             make_detection(score=1.5)
 
+    def test_detection_source_defaults_and_rejects_empty_value(self) -> None:
+        """Model provenance should default to YOLOE and remain nonempty."""
+        self.assertEqual(make_detection().source, "yoloe")
+        with self.assertRaisesRegex(ValueError, "source"):
+            VideoDetection(
+                bbox=np.asarray((0, 0, 10, 10), dtype=np.float32),
+                label="ball",
+                score=0.9,
+                class_id=0,
+                source="",
+            )
+
 
 class TestSequenceState(unittest.TestCase):
     def test_track_ids_start_at_one_and_preserve_identity(self) -> None:

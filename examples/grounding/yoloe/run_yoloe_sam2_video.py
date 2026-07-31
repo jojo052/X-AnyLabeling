@@ -52,6 +52,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--iou", type=float, default=0.70)
     parser.add_argument(
+        "--temporal-ball-model",
+        help=(
+            "Optional inference checkpoint created by train_temporal_ball.py. "
+            "Omit this argument to preserve the YOLOE + SAM 2 baseline."
+        ),
+    )
+    parser.add_argument("--temporal-ball-conf", type=float, default=0.25)
+    parser.add_argument("--temporal-ball-label", default="ball")
+    parser.add_argument("--temporal-ball-class-id", type=int, default=1)
+    parser.add_argument(
         "--propagation-guard-labels",
         nargs="+",
         default=["ball", "basketball"],
@@ -104,6 +114,7 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
     Returns:
         dict[str, Any]: Configuration accepted by ``YOLOESAM2Video``.
     """
+    temporal_model = getattr(args, "temporal_ball_model", None)
     return {
         "type": "yoloe_sam2_video",
         "name": "yoloe_11s_sam2_tiny_video-cli",
@@ -161,6 +172,19 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         "min_model_mask_iou": 0.50,
         "review_merge_gap": 3,
         "mask_fineness": 0.001,
+        "temporal_ball_enabled": bool(temporal_model),
+        "temporal_ball_model_path": (
+            os.path.abspath(temporal_model) if temporal_model else ""
+        ),
+        "temporal_ball_conf_threshold": float(
+            getattr(args, "temporal_ball_conf", 0.25)
+        ),
+        "temporal_ball_label": str(
+            getattr(args, "temporal_ball_label", "ball")
+        ),
+        "temporal_ball_class_id": int(
+            getattr(args, "temporal_ball_class_id", 1)
+        ),
     }
 
 
@@ -354,6 +378,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             runtime_config["input_height"],
             runtime_config["input_width"],
         ],
+        "temporal_ball": {
+            "enabled": runtime_config["temporal_ball_enabled"],
+            "checkpoint": (
+                Path(runtime_config["temporal_ball_model_path"]).name
+                if runtime_config["temporal_ball_enabled"]
+                else None
+            ),
+            "confidence_threshold": runtime_config[
+                "temporal_ball_conf_threshold"
+            ],
+            "label": runtime_config["temporal_ball_label"],
+            "class_id": runtime_config["temporal_ball_class_id"],
+        },
         "occlusion_recovery_config": {
             name: runtime_config[name]
             for name in (
