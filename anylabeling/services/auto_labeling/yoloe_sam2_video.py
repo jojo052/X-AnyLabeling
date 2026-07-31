@@ -19,6 +19,7 @@ from anylabeling.views.labeling.shape import Shape
 
 from .model import Model
 from .sam2_video_adapter import SAM2VideoAdapter
+from .temporal_ball import TemporalBallPredictor
 from .types import AutoLabelingResult
 from .video_annotation_scheduler import (
     VideoFrameAnnotation,
@@ -107,6 +108,7 @@ class YOLOESAM2Video(Model):
         self._sequence_directory: Optional[str] = None
         self._last_filename: Optional[str] = None
         self._autocast_context: Optional[Any] = None
+        self.temporal_ball: Optional[TemporalBallPredictor] = None
 
         resolved_paths: dict[str, str] = {}
         for field_name in (
@@ -142,10 +144,30 @@ class YOLOESAM2Video(Model):
         device = self._select_device(
             str(self.config.get("device_type", "cuda"))
         )
-        apply_postprocessing = bool(
-            self.config.get(
-                "sam2_apply_postprocessing", device.type != "cpu"
+        if bool(self.config.get("temporal_ball_enabled", False)):
+            temporal_path = os.path.abspath(
+                os.path.expanduser(
+                    str(self.config.get("temporal_ball_model_path", ""))
+                )
             )
+            if not os.path.isfile(temporal_path):
+                raise FileNotFoundError(
+                    "temporal_ball_model_path is required when the temporal "
+                    "basketball branch is enabled"
+                )
+            self.temporal_ball = TemporalBallPredictor(
+                temporal_path,
+                device=device,
+                confidence_threshold=float(
+                    self.config.get("temporal_ball_conf_threshold", 0.25)
+                ),
+                label=str(
+                    self.config.get("temporal_ball_label", "basketball")
+                ),
+                class_id=int(self.config.get("temporal_ball_class_id", 1)),
+            )
+        apply_postprocessing = bool(
+            self.config.get("sam2_apply_postprocessing", device.type != "cpu")
         )
         if apply_postprocessing:
             try:
@@ -197,6 +219,44 @@ class YOLOESAM2Video(Model):
             drift_patience=int(self.config.get("drift_patience", 1)),
             max_lost_frames=int(self.config.get("max_lost_frames", 10)),
             mask_threshold=float(self.config.get("sam2_mask_threshold", 0.0)),
+            propagation_guard_labels=tuple(
+                self.config.get(
+                    "propagation_guard_labels", ["ball", "basketball"]
+                )
+            ),
+            propagation_max_area_ratio=float(
+                self.config.get("propagation_max_area_ratio", 6.0)
+            ),
+            propagation_max_center_jump=float(
+                self.config.get("propagation_max_center_jump", 5.0)
+            ),
+            propagation_occluder_labels=tuple(
+                self.config.get(
+                    "propagation_occluder_labels", ["person", "player"]
+                )
+            ),
+            propagation_max_occluder_overlap=float(
+                self.config.get("propagation_max_occluder_overlap", 1.0)
+            ),
+            propagation_occluder_check_interval=int(
+                self.config.get("propagation_occluder_check_interval", 3)
+            ),
+            retired_track_ttl=int(self.config.get("retired_track_ttl", 150)),
+            reactivation_center_threshold=float(
+                self.config.get("reactivation_center_threshold", 3.0)
+            ),
+            reactivation_center_growth=float(
+                self.config.get("reactivation_center_growth", 0.06)
+            ),
+            reactivation_max_center_threshold=float(
+                self.config.get("reactivation_max_center_threshold", 12.0)
+            ),
+            reactivation_max_area_ratio=float(
+                self.config.get("reactivation_max_area_ratio", 4.0)
+            ),
+            reactivation_time_penalty=float(
+                self.config.get("reactivation_time_penalty", 0.50)
+            ),
             duplicate_mask_iou_threshold=float(
                 self.config.get("duplicate_mask_iou_threshold", 0.92)
             ),
@@ -311,6 +371,8 @@ class YOLOESAM2Video(Model):
         self.detector.set_auto_labeling_reset_tracker()
         self._sequence_directory = None
         self._last_filename = None
+        if self.temporal_ball is not None:
+            self.temporal_ball.reset()
 
     @staticmethod
     def _files_are_consecutive(previous: str, current: str) -> bool:
@@ -392,6 +454,8 @@ class YOLOESAM2Video(Model):
 
             if restart_sequence:
                 self.scheduler.start_sequence(sequence_directory, prompt)
+                if self.temporal_ball is not None:
+                    self.temporal_ball.reset()
                 self._sequence_directory = sequence_directory
                 current_index = 0
             else:
@@ -400,7 +464,19 @@ class YOLOESAM2Video(Model):
                     if explicit_index is None
                     else explicit_index
                 )
-            annotation = self.scheduler.process_frame(frame, current_index)
+            temporal_detection = (
+                self.temporal_ball.update(frame)
+                if self.temporal_ball is not None
+                else None
+            )
+            if temporal_detection is None:
+                annotation = self.scheduler.process_frame(frame, current_index)
+            else:
+                annotation = self.scheduler.process_frame(
+                    frame,
+                    current_index,
+                    supplemental_detections=[temporal_detection],
+                )
             self._last_filename = normalized_filename
             shapes = self._annotation_to_shapes(annotation)
             metadata = self._annotation_metadata(annotation)
@@ -513,6 +589,18 @@ class YOLOESAM2Video(Model):
             "sequence_id": self.scheduler.sequence_id,
             "frame_index": annotation.frame_index,
             "keyframe": annotation.keyframe,
+            "sources": dict(annotation.sources),
+            "events": [
+                {
+                    "type": event.event_type,
+                    "start_frame": event.start_frame,
+                    "end_frame": event.end_frame,
+                    "track_id": event.track_id,
+                    "severity": event.severity,
+                    "metrics": event.metrics,
+                }
+                for event in annotation.events
+            ],
             "review_required": bool(reasons),
             "review_reasons": reasons,
             "review_queue": self.scheduler.review_queue(),
@@ -521,6 +609,9 @@ class YOLOESAM2Video(Model):
     def unload(self) -> None:
         """Release both model backends and their temporal state."""
         self.scheduler.reset()
+        if self.temporal_ball is not None:
+            self.temporal_ball.reset()
+            self.temporal_ball = None
         self.detector.unload()
         if self._autocast_context is not None:
             self._autocast_context.__exit__(None, None, None)

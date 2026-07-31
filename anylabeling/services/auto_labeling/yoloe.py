@@ -122,6 +122,7 @@ class YOLOE(Model):
         # Cache text prompt state to avoid unnecessary model rebuilds
         self._current_text_prompt = None
         self._prompt_free_initialized = False
+        self._invalid_bbox_warning_count = 0
 
         # Model configuration
         input_width = self.config.get("input_width", 640)
@@ -450,6 +451,23 @@ class YOLOE(Model):
         masks = detections.mask
         observations: list[VideoDetection] = []
         for index, bbox in enumerate(detections.xyxy):
+            bbox_array = np.asarray(bbox, dtype=np.float64).reshape(-1)
+            if (
+                bbox_array.size != 4
+                or not np.isfinite(bbox_array).all()
+                or bbox_array[2] <= bbox_array[0]
+                or bbox_array[3] <= bbox_array[1]
+            ):
+                warning_count = getattr(
+                    self, "_invalid_bbox_warning_count", 0
+                )
+                if warning_count < 5:
+                    logger.warning(
+                        "Skipping invalid YOLOE detection box at index "
+                        f"{index}: {bbox_array.tolist()}"
+                    )
+                self._invalid_bbox_warning_count = warning_count + 1
+                continue
             class_id = (
                 int(class_ids[index]) if class_ids is not None else index
             )
@@ -461,7 +479,7 @@ class YOLOE(Model):
                 mask = np.asarray(masks[index], dtype=bool)
             observations.append(
                 VideoDetection(
-                    bbox=np.asarray(bbox, dtype=np.float64),
+                    bbox=bbox_array,
                     label=str(class_names[index]),
                     score=confidence,
                     class_id=class_id,

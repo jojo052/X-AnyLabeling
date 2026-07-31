@@ -31,10 +31,13 @@ class FakeScheduler:
         self.starts.append((sequence_id, text_prompt))
 
     def process_frame(
-        self, frame: object, frame_index: int
+        self,
+        frame: object,
+        frame_index: int,
+        supplemental_detections: object = None,
     ) -> VideoFrameAnnotation:
         """Accept one strictly sequential frame."""
-        del frame
+        del frame, supplemental_detections
         if frame_index != self.frame_index + 1:
             raise ValueError("non-sequential frame")
         self.frame_index = frame_index
@@ -57,6 +60,7 @@ def _model() -> YOLOESAM2Video:
     model.scheduler = FakeScheduler()
     model._sequence_directory = None
     model._last_filename = None
+    model.temporal_ball = None
     model.replace = True
     return model
 

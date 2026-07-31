@@ -229,6 +229,38 @@ def test_periodic_detection_and_intermediate_propagation_keep_identity() -> (
     assert detector.calls == ["player.ball", "player.ball"]
 
 
+def test_temporal_candidate_enters_scheduler_without_forcing_yoloe() -> None:
+    """A per-frame temporal ball candidate should reuse normal ID handling."""
+    player = _detection("player", (2, 2, 8, 12), 0)
+    temporal_ball = VideoDetection(
+        bbox=np.asarray((20, 4, 24, 8), dtype=np.float64),
+        label="ball",
+        score=0.8,
+        class_id=1,
+        mask=None,
+        source="temporal_ball",
+    )
+    scheduler, detector, predictor = _scheduler(
+        [[player]],
+        [{1: player.mask}],
+        detection_interval=15,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    second = scheduler.process_frame(
+        frame, 1, supplemental_detections=[temporal_ball]
+    )
+
+    assert detector.calls == ["player.ball"]
+    assert {item.label for item in second.observations.values()} == {
+        "player",
+        "ball",
+    }
+    assert second.sources[2] == "temporal_ball_new_sam2_object"
+    assert predictor.reset_count == 1
+
+
 def test_reordered_detector_results_do_not_swap_group_ids() -> None:
     """Hungarian association should be independent of detector ordering."""
     player = _detection("player", (2, 2, 8, 12), 0)
@@ -348,15 +380,16 @@ def test_missing_masks_force_redetection_and_create_track_break() -> None:
     assert queue[0]["track_ids"] == [1]
 
 
-def test_retired_track_cannot_claim_a_later_object() -> None:
-    """A target beyond the loss window should release its old identity."""
+def test_retired_track_recovers_identity_within_150_frames() -> None:
+    """A compatible rediscovery should reactivate the retired identity."""
     player = _detection("player", (2, 2, 8, 12), 0)
     later_player = _detection("player", (2, 2, 8, 12), 0)
     scheduler, detector, _ = _scheduler(
         [[player], [], [later_player]],
-        [{}, {}, {}, {2: later_player.mask}],
+        [{}, {}, {}, {1: later_player.mask}],
         detection_interval=20,
         max_lost_frames=1,
+        retired_track_ttl=150,
     )
     frame = np.zeros((32, 32, 3), dtype=np.uint8)
 
@@ -364,13 +397,205 @@ def test_retired_track_cannot_claim_a_later_object() -> None:
     scheduler.process_frame(frame, 1)
     scheduler.process_frame(frame, 2)
     assert scheduler.tracks == {}
+    assert list(scheduler.retired_tracks) == [1]
 
     rediscovered = scheduler.process_frame(frame, 3, force_detect=True)
     scheduler.process_frame(frame, 4)
 
+    assert list(rediscovered.observations) == [1]
+    assert rediscovered.sources[1] == "yoloe_reactivated_sam2"
+    assert list(scheduler.tracks) == [1]
+    assert scheduler.retired_tracks == {}
+    assert len(detector.calls) == 3
+
+
+def test_expired_retired_track_allocates_a_new_identity() -> None:
+    """A rediscovery after the recovery TTL should receive a new ID."""
+    ball = _detection("ball", (2, 2, 6, 6), 1)
+    scheduler, _, _ = _scheduler(
+        [[ball], [], [], [ball]],
+        [{}, {}, {}],
+        detection_interval=20,
+        max_lost_frames=1,
+        retired_track_ttl=0,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    scheduler.process_frame(frame, 1)
+    scheduler.process_frame(frame, 2)
+    rediscovered = scheduler.process_frame(frame, 3, force_detect=True)
+
     assert list(rediscovered.observations) == [2]
     assert list(scheduler.tracks) == [2]
-    assert len(detector.calls) == 3
+    assert scheduler.retired_tracks == {}
+
+
+def test_retired_track_ttl_starts_when_track_enters_pool() -> None:
+    """The full retention window should begin on the retirement frame."""
+    ball = _detection("ball", (2, 2, 6, 6), 1)
+    scheduler, _, _ = _scheduler(
+        [[ball], []],
+        [{}, {}],
+        detection_interval=20,
+        max_lost_frames=1,
+        retired_track_ttl=150,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    scheduler.process_frame(frame, 1)
+    scheduler.process_frame(frame, 2)
+    assert scheduler.retired_tracks[1].retired_frame == 2
+
+    scheduler._expire_retired_tracks(152)
+    assert list(scheduler.retired_tracks) == [1]
+
+    scheduler._expire_retired_tracks(153)
+    assert scheduler.retired_tracks == {}
+
+
+def test_ball_drift_to_person_is_rejected_and_reseeded_on_same_frame() -> None:
+    """An implausibly enlarged ball mask should not replace track state."""
+    ball = _detection("ball", (4, 4, 8, 8), 1)
+    moved_ball = _detection("ball", (14, 4, 18, 8), 1)
+    person_mask = _mask(2, 2, 18, 28)
+    scheduler, detector, predictor = _scheduler(
+        [[ball], [moved_ball]],
+        [{1: person_mask}],
+        detection_interval=20,
+        reinitialize_cooldown=10,
+        propagation_max_area_ratio=4.0,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    scheduler.tracks[1].last_reinitialize_frame = 0
+    corrected = scheduler.process_frame(frame, 1)
+
+    assert corrected.keyframe is True
+    assert len(detector.calls) == 2
+    assert list(corrected.observations) == [1]
+    assert corrected.sources[1] == "yoloe_reinitialized_sam2"
+    assert predictor.reset_count == 1
+    assert predictor.add_calls[-1] == (0, 1)
+    assert any(
+        event.event_type == QUALITY_MODEL_DISAGREEMENT
+        and event.metrics.get("reason") == "untrusted_sam2_propagation"
+        for event in corrected.events
+    )
+
+
+def test_rejected_ball_mask_does_not_pollute_track_when_detector_misses() -> (
+    None
+):
+    """A SAM restart should not reinsert a rejected detector miss."""
+    ball = _detection("ball", (4, 4, 8, 8), 1)
+    hoop = _detection("hoop", (20, 4, 28, 12), 2)
+    person_mask = _mask(2, 2, 18, 28)
+    scheduler, detector, predictor = _scheduler(
+        [[ball], [hoop]],
+        [{1: person_mask}],
+        detection_interval=20,
+        propagation_max_area_ratio=4.0,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    rejected = scheduler.process_frame(frame, 1)
+
+    assert rejected.keyframe is True
+    assert 1 not in rejected.observations
+    assert 2 in rejected.observations
+    assert len(detector.calls) == 2
+    assert predictor.reset_count == 1
+    assert scheduler.tracks[1].last_seen_frame == 0
+    np.testing.assert_array_equal(scheduler.tracks[1].last_bbox, ball.bbox)
+
+
+def test_person_overlap_with_detector_confirmation_keeps_propagation() -> None:
+    """A detected ball beside a person should not trigger a SAM restart."""
+    ball = _detection("ball", (4, 4, 8, 8), 1)
+    person = _detection("person", (2, 2, 18, 28), 0)
+    absorbed_ball = _mask(4, 4, 8, 8)
+    person_mask = _mask(2, 2, 18, 28)
+    scheduler, detector, predictor = _scheduler(
+        [[ball, person], [ball, person]],
+        [{1: absorbed_ball, 2: person_mask}],
+        detection_interval=20,
+        propagation_max_area_ratio=10.0,
+        propagation_max_center_jump=10.0,
+        propagation_max_occluder_overlap=0.60,
+        propagation_occluder_check_interval=1,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    corrected = scheduler.process_frame(frame, 1)
+
+    assert corrected.keyframe is True
+    assert len(detector.calls) == 2
+    assert corrected.sources[1] == "sam2_propagation"
+    assert predictor.reset_count == 0
+    assert not any(
+        event.metrics.get("reason") == "possible_person_occlusion"
+        for event in corrected.events
+    )
+
+
+def test_person_overlap_without_ball_detection_suppresses_old_id() -> None:
+    """A SAM restart should not reinsert an unconfirmed occluded ball."""
+    ball = _detection("ball", (4, 4, 8, 8), 1)
+    person = _detection("person", (2, 2, 18, 28), 0)
+    hoop = _detection("hoop", (20, 4, 28, 12), 2)
+    absorbed_ball = _mask(8, 8, 12, 12)
+    person_mask = _mask(2, 2, 18, 28)
+    scheduler, detector, predictor = _scheduler(
+        [[ball, person], [person, hoop]],
+        [{1: absorbed_ball, 2: person_mask}],
+        detection_interval=20,
+        propagation_max_area_ratio=10.0,
+        propagation_max_center_jump=10.0,
+        propagation_max_occluder_overlap=0.60,
+        propagation_occluder_check_interval=1,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    occluded = scheduler.process_frame(frame, 1)
+
+    assert occluded.keyframe is True
+    assert 1 not in occluded.observations
+    assert 2 in occluded.observations
+    assert len(detector.calls) == 2
+    assert predictor.reset_count == 1
+    assert scheduler.tracks[1].last_seen_frame == 0
+    assert any(
+        event.metrics.get("reason") == "possible_person_occlusion"
+        for event in occluded.events
+    )
+
+
+def test_retired_identity_requires_matching_class() -> None:
+    """A different class at the same location should receive a new ID."""
+    player = _detection("player", (2, 2, 8, 12), 0)
+    ball = _detection("ball", (2, 2, 8, 12), 1)
+    scheduler, _, _ = _scheduler(
+        [[player], [ball]],
+        [{}, {}],
+        detection_interval=20,
+        max_lost_frames=0,
+        retired_track_ttl=150,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    scheduler.process_frame(frame, 1)
+    rediscovered = scheduler.process_frame(frame, 2, force_detect=True)
+
+    assert list(rediscovered.observations) == [2]
+    assert rediscovered.observations[2].label == "ball"
+    assert list(scheduler.retired_tracks) == [1]
 
 
 def test_converged_masks_retire_duplicate_track() -> None:
@@ -391,8 +616,7 @@ def test_converged_masks_retire_duplicate_track() -> None:
     assert list(second.observations) == [1]
     assert list(scheduler.tracks) == [1]
     assert any(
-        event.event_type == QUALITY_DUPLICATE_TRACK
-        and event.track_id == 2
+        event.event_type == QUALITY_DUPLICATE_TRACK and event.track_id == 2
         for event in second.events
     )
 
@@ -408,4 +632,5 @@ def test_reset_clears_identity_and_review_state() -> None:
 
     assert scheduler.frame_index == -1
     assert scheduler.tracks == {}
+    assert scheduler.retired_tracks == {}
     assert scheduler.review_queue() == []

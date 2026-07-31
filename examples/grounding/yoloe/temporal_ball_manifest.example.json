@@ -1,0 +1,19 @@
+{
+  "ball_class_id": 1,
+  "sequences": [
+    {
+      "id": "001",
+      "split": "train",
+      "video": "/path/to/001.mp4",
+      "labels": "/path/to/001/labels/train",
+      "events": ["/path/to/001.jsonl"]
+    },
+    {
+      "id": "010",
+      "split": "validation",
+      "video": "/path/to/010.mp4",
+      "labels": "/path/to/010/labels/train",
+      "events": ["/path/to/010.jsonl"]
+    }
+  ]
+}

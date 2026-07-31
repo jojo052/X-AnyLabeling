@@ -80,6 +80,48 @@ class TestYoloeEmbeddingModel(unittest.TestCase):
 
 
 class TestYoloeTracking(unittest.TestCase):
+    def test_predict_detections_skips_degenerate_boxes(self):
+        class FakeDetections:
+            """Minimal supervision detections result for conversion tests."""
+
+            xyxy = np.asarray(
+                [[10, 10, 10, 20], [4, 5, 14, 15]], dtype=np.float32
+            )
+            class_id = np.asarray([0, 1], dtype=np.int64)
+            confidence = np.asarray([0.6, 0.9], dtype=np.float32)
+            mask = None
+
+            def __getitem__(self, key):
+                """Return class names for the supervision data field."""
+                if key != "class_name":
+                    raise KeyError(key)
+                return np.asarray(["basketball", "person"])
+
+        model = mock.Mock()
+        model.predict.return_value = [object()]
+        instance = SimpleNamespace(
+            input_shape=(1280, 1280),
+            conf_thres=0.1,
+            iou_thres=0.7,
+            _parse_text_prompt=lambda prompt: [prompt],
+            _get_text_model=mock.Mock(return_value=model),
+        )
+
+        with mock.patch.object(
+            yoloe.sv.Detections,
+            "from_ultralytics",
+            return_value=FakeDetections(),
+        ):
+            detections = yoloe.YOLOE.predict_detections(
+                instance, np.zeros((32, 32, 3), dtype=np.uint8), "person"
+            )
+
+        self.assertEqual(len(detections), 1)
+        self.assertEqual(detections[0].label, "person")
+        np.testing.assert_array_equal(
+            detections[0].bbox, np.asarray([4, 5, 14, 15])
+        )
+
     def test_update_tracker_uses_detection_indices(self):
         tracker = mock.Mock()
         tracker.update.return_value = np.array(

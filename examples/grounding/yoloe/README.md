@@ -304,3 +304,68 @@ python examples/grounding/yoloe/benchmark_ball_resolution.py \
 
 The tiled mode uses 960-pixel tiles with 20 percent overlap by default and
 maps all detections back to source-video coordinates before NMS.
+
+### Temporal Basketball Experimental Branch
+
+The optional temporal branch provides a complete small-scale training and
+inference path for fast basketballs:
+
+```text
+five causal RGB frames
+→ shared convolutional backbone
+→ Transformer encoder
+→ current-frame heatmap, normalized box, and visibility state
+→ supplemental detection in the existing ID and SAM 2 scheduler
+```
+
+Visibility has three supervised states: `visible`, `person_occlusion`, and
+`out_of_frame`. Reviewed JSONL events provide the latter two states and take
+priority over YOLO boxes inside their confirmed missing-frame intervals.
+
+Copy `temporal_ball_manifest.example.json` and assign whole videos to either
+`train` or `validation`. Do not randomly split adjacent windows from one
+video, because that leaks nearly identical frames into validation.
+
+Train one model scale:
+
+```bash
+python examples/grounding/yoloe/train_temporal_ball.py \
+  --manifest /path/to/temporal_manifest.json \
+  --output /path/to/temporal-small \
+  --scale small \
+  --window-size 5 \
+  --image-size 224 \
+  --epochs 10 \
+  --device cuda
+```
+
+Run a controlled parameter and effective-data grid:
+
+```bash
+python examples/grounding/yoloe/run_temporal_ball_scaling.py \
+  --manifest /path/to/temporal_manifest.json \
+  --output /path/to/scaling-runs \
+  --scales tiny small base \
+  --sample-budgets 500 1000 2000 \
+  --epochs 10
+```
+
+Every summary records trainable parameters, decoded training and validation
+frames, effective samples per epoch, loss, visibility accuracy, visible-ball
+center recall, and center error. This is a finite-data capacity experiment.
+A plateau at larger scales supports a data or optimization limit within this
+dataset and training setup. It does not establish a universal scaling law.
+
+Enable a trained checkpoint in the existing CLI without changing YOLOE's
+redetection interval:
+
+```bash
+python examples/grounding/yoloe/run_yoloe_sam2_video.py \
+  [existing model and video arguments] \
+  --temporal-ball-model /path/to/best.pt \
+  --temporal-ball-conf 0.25
+```
+
+The built-in YAML keeps `temporal_ball_enabled: false`. Existing GUI behavior
+remains unchanged until a checkpoint path is supplied and the option is
+explicitly enabled.

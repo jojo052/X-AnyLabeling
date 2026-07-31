@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -44,8 +44,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--iou", type=float, default=0.70)
     parser.add_argument(
+        "--propagation-max-area-ratio", type=float, default=6.0
+    )
+    parser.add_argument(
+        "--propagation-max-center-jump", type=float, default=5.0
+    )
+    parser.add_argument(
+        "--propagation-max-occluder-overlap", type=float, default=1.0
+    )
+    parser.add_argument(
         "--output-mode", choices=("polygon", "rectangle"), default="polygon"
     )
+    parser.add_argument("--temporal-ball-model")
+    parser.add_argument("--temporal-ball-conf", type=float, default=0.25)
     return parser.parse_args()
 
 
@@ -61,8 +72,8 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         "sam2_model_cfg": args.sam2_config,
         "sam2_model_path": os.path.abspath(args.sam2_model),
         "device_type": "cuda",
-        "input_height": 640,
-        "input_width": 640,
+        "input_height": 1280,
+        "input_width": 1280,
         "iou_threshold": args.iou,
         "conf_threshold": args.conf,
         "class_conf_thresholds": {
@@ -80,6 +91,19 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         "reinitialize_cooldown": 3,
         "drift_patience": 1,
         "max_lost_frames": 10,
+        "propagation_guard_labels": ["ball", "basketball"],
+        "propagation_max_area_ratio": args.propagation_max_area_ratio,
+        "propagation_max_center_jump": args.propagation_max_center_jump,
+        "propagation_occluder_labels": ["person", "player"],
+        "propagation_max_occluder_overlap": (
+            args.propagation_max_occluder_overlap
+        ),
+        "retired_track_ttl": 150,
+        "reactivation_center_threshold": 3.0,
+        "reactivation_center_growth": 0.06,
+        "reactivation_max_center_threshold": 12.0,
+        "reactivation_max_area_ratio": 4.0,
+        "reactivation_time_penalty": 0.50,
         "duplicate_mask_iou_threshold": 0.92,
         "duplicate_bbox_iou_threshold": 0.95,
         "cross_class_duplicate_iou_threshold": 0.98,
@@ -94,6 +118,11 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         "min_model_mask_iou": 0.50,
         "review_merge_gap": 3,
         "mask_fineness": 0.001,
+        "temporal_ball_enabled": bool(args.temporal_ball_model),
+        "temporal_ball_model_path": args.temporal_ball_model or "",
+        "temporal_ball_conf_threshold": args.temporal_ball_conf,
+        "temporal_ball_label": "basketball",
+        "temporal_ball_class_id": 1,
     }
 
 
@@ -175,10 +204,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         repository_root / "anylabeling/configs/xanylabeling_config.yaml"
     )
     QCoreApplication.instance() or QCoreApplication([])
-    model = YOLOESAM2Video(build_config(args), print)
+    runtime_config = build_config(args)
+    model = YOLOESAM2Video(runtime_config, print)
     model.output_mode = args.output_mode
     track_frames: dict[int, list[int]] = defaultdict(list)
     track_labels: dict[int, str] = {}
+    source_counts: Counter[str] = Counter()
+    event_counts: Counter[str] = Counter()
     keyframe_count = 0
     started_at = time.perf_counter()
     try:
@@ -193,6 +225,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             save_frame_result(frame_path, label_dir, result)
             metadata = getattr(result, "metadata", {}) or {}
             keyframe_count += int(bool(metadata.get("keyframe")))
+            source_counts.update(
+                str(source) for source in metadata.get("sources", {}).values()
+            )
+            event_counts.update(
+                str(event.get("type"))
+                for event in metadata.get("events", [])
+                if event.get("type")
+            )
             for shape in result.shapes:
                 if shape.group_id is None:
                     continue
@@ -244,6 +284,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "prompt": args.prompt,
         "redetect_interval": args.redetect_interval,
         "keyframes": keyframe_count,
+        "input_shape": [
+            runtime_config["input_height"],
+            runtime_config["input_width"],
+        ],
+        "source_counts": dict(sorted(source_counts.items())),
+        "event_counts": dict(sorted(event_counts.items())),
         "tracks": tracks,
         "review_segments": len(review_queue),
         "review_queue": str(review_path),
