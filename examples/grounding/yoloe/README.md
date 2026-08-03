@@ -373,6 +373,11 @@ Assign complete videos to `train` or `validation`. The trainer rejects a video
 path used in both splits and rejects duplicate sequence IDs. Adjacent windows
 from one video therefore stay on one side of evaluation.
 
+The manifest's `ball_class_id` is the class ID stored in each five-column YOLO
+label file on disk. It stays independent of the text-prompt order used during
+runtime inference. For example, keep `ball_class_id: 0` when basketball rows
+begin with `0`, even when a runtime prompt assigns basketball class ID `1`.
+
 The temporal target loader applies these supervision rules:
 
 - one unambiguous basketball box supervises a visible frame;
@@ -414,6 +419,17 @@ state, or the complete training history, so training cannot resume from it.
 `inference_only`.
 
 Run the trained checkpoint through the full 1280 YOLOE video pipeline:
+
+`--temporal-ball-class-id` is the zero-based position of
+`--temporal-ball-label` in the runtime `--prompt`. Dot and comma separators
+produce the same order. The CLI validates this mapping before loading models
+when `--temporal-ball-model` is supplied. Current prompt mappings include:
+
+| Runtime prompt | Temporal label | Runtime class ID |
+|---|---|---:|
+| `person.basketball.basketball hoop` | `basketball` | `1` |
+| `basketball.person.basketball hoop` | `basketball` | `0` |
+| `sports ball.person.basketball hoop` | `sports ball` | `0` |
 
 ```bash
 python examples/grounding/yoloe/run_yoloe_sam2_video.py \

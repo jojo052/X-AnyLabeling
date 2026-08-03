@@ -1,5 +1,5 @@
 {
-  "ball_class_id": 1,
+  "ball_class_id": 0,
   "sequences": [
     {
       "id": "train-video-001",

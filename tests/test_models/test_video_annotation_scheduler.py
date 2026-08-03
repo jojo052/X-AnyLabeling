@@ -3,6 +3,7 @@
 from collections import deque
 
 import numpy as np
+import pytest
 
 from anylabeling.services.auto_labeling.sam2_video_adapter import (
     SAM2VideoAdapter,
@@ -262,6 +263,147 @@ def test_cli_keeps_baseline_defaults_and_accepts_experimental_thresholds() -> (
         "basketball": 0.10,
         "basketball hoop": 0.20,
     }
+
+
+@pytest.mark.parametrize(
+    ("prompt", "label", "class_id"),
+    [
+        ("person,basketball,basketball hoop", "basketball", 1),
+        ("basketball.person.basketball hoop", "basketball", 0),
+        ("sports ball.person.basketball hoop", "sports ball", 0),
+    ],
+)
+def test_cli_validates_enabled_temporal_label_against_prompt_index(
+    prompt: str,
+    label: str,
+    class_id: int,
+) -> None:
+    """An enabled temporal checkpoint should share YOLOE class semantics."""
+    required_args = [
+        "--video",
+        "video.mp4",
+        "--output",
+        "output",
+        "--yoloe-model",
+        "yoloe.pt",
+        "--yoloe-pf-model",
+        "yoloe-pf.pt",
+        "--embedding-model",
+        "embedding.pt",
+        "--sam2-model",
+        "sam2.pt",
+        "--temporal-ball-model",
+        "temporal.pt",
+    ]
+
+    config = build_cli_config(
+        parse_cli_args(
+            [
+                *required_args,
+                "--prompt",
+                prompt,
+                "--temporal-ball-label",
+                label,
+                "--temporal-ball-class-id",
+                str(class_id),
+            ]
+        )
+    )
+
+    assert config["temporal_ball_enabled"] is True
+    assert config["temporal_ball_label"] == label
+    assert config["temporal_ball_class_id"] == class_id
+
+
+@pytest.mark.parametrize(
+    ("prompt", "label", "class_id", "message"),
+    [
+        (
+            "person.basketball.basketball hoop",
+            "basketball",
+            0,
+            "must match the --prompt label",
+        ),
+        (
+            "basketball.person.basketball hoop",
+            "basketball",
+            3,
+            "must be a zero-based index",
+        ),
+        (
+            "basketball.person",
+            "basketball",
+            -1,
+            "must be a zero-based index",
+        ),
+    ],
+)
+def test_cli_rejects_invalid_enabled_temporal_prompt_mapping(
+    prompt: str,
+    label: str,
+    class_id: int,
+    message: str,
+) -> None:
+    """Invalid temporal prompt mappings should fail before model loading."""
+    args = parse_cli_args(
+        [
+            "--video",
+            "video.mp4",
+            "--output",
+            "output",
+            "--yoloe-model",
+            "yoloe.pt",
+            "--yoloe-pf-model",
+            "yoloe-pf.pt",
+            "--embedding-model",
+            "embedding.pt",
+            "--sam2-model",
+            "sam2.pt",
+            "--prompt",
+            prompt,
+            "--temporal-ball-model",
+            "temporal.pt",
+            "--temporal-ball-label",
+            label,
+            "--temporal-ball-class-id",
+            str(class_id),
+        ]
+    )
+
+    with pytest.raises(ValueError, match=message):
+        build_cli_config(args)
+
+
+def test_cli_skips_temporal_prompt_validation_for_baseline() -> None:
+    """Disabled temporal inference should preserve prior baseline behavior."""
+    args = parse_cli_args(
+        [
+            "--video",
+            "video.mp4",
+            "--output",
+            "output",
+            "--yoloe-model",
+            "yoloe.pt",
+            "--yoloe-pf-model",
+            "yoloe-pf.pt",
+            "--embedding-model",
+            "embedding.pt",
+            "--sam2-model",
+            "sam2.pt",
+            "--prompt",
+            "person.basketball",
+            "--temporal-ball-label",
+            "different-label",
+            "--temporal-ball-class-id",
+            "99",
+        ]
+    )
+
+    config = build_cli_config(args)
+
+    assert config["temporal_ball_enabled"] is False
+    assert config["temporal_ball_label"] == "different-label"
+    assert config["temporal_ball_class_id"] == 99
 
 
 def test_sports_ball_is_guarded_by_default() -> None:
