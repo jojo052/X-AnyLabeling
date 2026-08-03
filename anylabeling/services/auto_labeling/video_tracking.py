@@ -159,6 +159,7 @@ class VideoDetection:
         score (float): Model confidence in the inclusive range ``[0, 1]``.
         class_id (int): Numeric class identifier.
         mask (Optional[np.ndarray]): Optional two-dimensional instance mask.
+        source (str): Detector family that produced the observation.
     """
 
     bbox: np.ndarray
@@ -166,6 +167,7 @@ class VideoDetection:
     score: float
     class_id: int
     mask: Optional[np.ndarray] = None
+    source: str = "yoloe"
 
     def __post_init__(self) -> None:
         """Validate mutable array inputs and scalar metadata.
@@ -180,6 +182,8 @@ class VideoDetection:
             raise ValueError("score must be finite and in the range [0, 1]")
         if self.class_id < 0:
             raise ValueError("class_id must be non-negative")
+        if not self.source:
+            raise ValueError("source must not be empty")
         if self.mask is not None:
             self.mask = _validate_mask(self.mask)
 

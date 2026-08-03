@@ -3,6 +3,7 @@
 from collections import deque
 
 import numpy as np
+import pytest
 
 from anylabeling.services.auto_labeling.sam2_video_adapter import (
     SAM2VideoAdapter,
@@ -45,6 +46,7 @@ def _detection(
     label: str,
     bbox: tuple[int, int, int, int],
     class_id: int,
+    source: str = "yoloe",
 ) -> VideoDetection:
     """Create a detector observation with a matching mask.
 
@@ -52,6 +54,7 @@ def _detection(
         label (str): Class label.
         bbox (tuple[int, int, int, int]): ``xyxy`` box.
         class_id (int): Numeric class ID.
+        source (str): Detector family name.
 
     Returns:
         VideoDetection: Test observation.
@@ -62,6 +65,7 @@ def _detection(
         score=0.9,
         class_id=class_id,
         mask=_mask(*bbox).astype(bool),
+        source=source,
     )
 
 
@@ -209,8 +213,10 @@ def _scheduler(
     return scheduler, detector, predictor
 
 
-def test_cli_keeps_baseline_defaults_and_accepts_class_thresholds() -> None:
-    """The explicit 1280 run should match its class-threshold values."""
+def test_cli_keeps_baseline_defaults_and_accepts_experimental_thresholds() -> (
+    None
+):
+    """The explicit 1280 run should match its class-threshold YAML values."""
     required_args = [
         "--video",
         "video.mp4",
@@ -227,7 +233,7 @@ def test_cli_keeps_baseline_defaults_and_accepts_class_thresholds() -> None:
     ]
 
     baseline = build_cli_config(parse_cli_args(required_args))
-    configured = build_cli_config(
+    experimental = build_cli_config(
         parse_cli_args(
             [
                 *required_args,
@@ -249,14 +255,155 @@ def test_cli_keeps_baseline_defaults_and_accepts_class_thresholds() -> None:
     assert baseline["input_width"] == 640
     assert baseline["conf_threshold"] == 0.25
     assert baseline["class_conf_thresholds"] == {}
-    assert configured["input_height"] == 1280
-    assert configured["input_width"] == 1280
-    assert configured["conf_threshold"] == 0.10
-    assert configured["class_conf_thresholds"] == {
+    assert experimental["input_height"] == 1280
+    assert experimental["input_width"] == 1280
+    assert experimental["conf_threshold"] == 0.10
+    assert experimental["class_conf_thresholds"] == {
         "person": 0.25,
         "basketball": 0.10,
         "basketball hoop": 0.20,
     }
+
+
+@pytest.mark.parametrize(
+    ("prompt", "label", "class_id"),
+    [
+        ("person,basketball,basketball hoop", "basketball", 1),
+        ("basketball.person.basketball hoop", "basketball", 0),
+        ("sports ball.person.basketball hoop", "sports ball", 0),
+    ],
+)
+def test_cli_validates_enabled_temporal_label_against_prompt_index(
+    prompt: str,
+    label: str,
+    class_id: int,
+) -> None:
+    """An enabled temporal checkpoint should share YOLOE class semantics."""
+    required_args = [
+        "--video",
+        "video.mp4",
+        "--output",
+        "output",
+        "--yoloe-model",
+        "yoloe.pt",
+        "--yoloe-pf-model",
+        "yoloe-pf.pt",
+        "--embedding-model",
+        "embedding.pt",
+        "--sam2-model",
+        "sam2.pt",
+        "--temporal-ball-model",
+        "temporal.pt",
+    ]
+
+    config = build_cli_config(
+        parse_cli_args(
+            [
+                *required_args,
+                "--prompt",
+                prompt,
+                "--temporal-ball-label",
+                label,
+                "--temporal-ball-class-id",
+                str(class_id),
+            ]
+        )
+    )
+
+    assert config["temporal_ball_enabled"] is True
+    assert config["temporal_ball_label"] == label
+    assert config["temporal_ball_class_id"] == class_id
+
+
+@pytest.mark.parametrize(
+    ("prompt", "label", "class_id", "message"),
+    [
+        (
+            "person.basketball.basketball hoop",
+            "basketball",
+            0,
+            "must match the --prompt label",
+        ),
+        (
+            "basketball.person.basketball hoop",
+            "basketball",
+            3,
+            "must be a zero-based index",
+        ),
+        (
+            "basketball.person",
+            "basketball",
+            -1,
+            "must be a zero-based index",
+        ),
+    ],
+)
+def test_cli_rejects_invalid_enabled_temporal_prompt_mapping(
+    prompt: str,
+    label: str,
+    class_id: int,
+    message: str,
+) -> None:
+    """Invalid temporal prompt mappings should fail before model loading."""
+    args = parse_cli_args(
+        [
+            "--video",
+            "video.mp4",
+            "--output",
+            "output",
+            "--yoloe-model",
+            "yoloe.pt",
+            "--yoloe-pf-model",
+            "yoloe-pf.pt",
+            "--embedding-model",
+            "embedding.pt",
+            "--sam2-model",
+            "sam2.pt",
+            "--prompt",
+            prompt,
+            "--temporal-ball-model",
+            "temporal.pt",
+            "--temporal-ball-label",
+            label,
+            "--temporal-ball-class-id",
+            str(class_id),
+        ]
+    )
+
+    with pytest.raises(ValueError, match=message):
+        build_cli_config(args)
+
+
+def test_cli_skips_temporal_prompt_validation_for_baseline() -> None:
+    """Disabled temporal inference should preserve prior baseline behavior."""
+    args = parse_cli_args(
+        [
+            "--video",
+            "video.mp4",
+            "--output",
+            "output",
+            "--yoloe-model",
+            "yoloe.pt",
+            "--yoloe-pf-model",
+            "yoloe-pf.pt",
+            "--embedding-model",
+            "embedding.pt",
+            "--sam2-model",
+            "sam2.pt",
+            "--prompt",
+            "person.basketball",
+            "--temporal-ball-label",
+            "different-label",
+            "--temporal-ball-class-id",
+            "99",
+        ]
+    )
+
+    config = build_cli_config(args)
+
+    assert config["temporal_ball_enabled"] is False
+    assert config["temporal_ball_label"] == "different-label"
+    assert config["temporal_ball_class_id"] == 99
 
 
 def test_sports_ball_is_guarded_by_default() -> None:
@@ -286,6 +433,136 @@ def test_periodic_detection_and_intermediate_propagation_keep_identity() -> (
     assert list(keyframe.observations) == [1]
     assert middle.sources[1] == "sam2_propagation"
     assert detector.calls == ["player.ball", "player.ball"]
+
+
+def test_temporal_candidate_does_not_make_yoloe_keyframe() -> None:
+    """An auxiliary candidate should enter SAM without changing keyframe."""
+    player = _detection("player", (2, 2, 8, 12), 0)
+    temporal_ball = _detection(
+        "ball", (20, 4, 24, 8), 1, source="temporal_ball"
+    )
+    scheduler, detector, predictor = _scheduler(
+        [[player]],
+        [{1: player.mask}],
+        detection_interval=20,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    second = scheduler.process_frame(
+        frame, 1, supplemental_detections=[temporal_ball]
+    )
+
+    assert second.keyframe is False
+    assert detector.calls == ["player.ball"]
+    assert second.sources[2] == "temporal_ball_new_sam2_object"
+    assert predictor.reset_count == 1
+    assert scheduler.tracks[2].last_detector_frame == -1
+    assert scheduler.tracks[2].last_reliable_bbox is None
+    assert scheduler.tracks[2].last_reliable_frame == -1
+
+
+def test_yoloe_suppresses_overlapping_same_class_temporal_candidate() -> None:
+    """Same-object temporal evidence should not create a duplicate identity."""
+    ball = _detection("ball", (4, 4, 10, 10), 1)
+    temporal_ball = _detection(
+        "ball", (5, 4, 11, 10), 1, source="temporal_ball"
+    )
+    scheduler, _, _ = _scheduler(
+        [[ball]],
+        [],
+        supplemental_nms_iou_threshold=0.50,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    first = scheduler.process_frame(
+        frame, 0, supplemental_detections=[temporal_ball]
+    )
+
+    assert list(first.observations) == [1]
+    assert list(scheduler.tracks) == [1]
+    assert first.sources[1] == "yoloe_new_sam2_object"
+    assert scheduler.tracks[1].last_reliable_frame == 0
+
+
+def test_yoloe_claims_existing_identity_before_temporal_candidate() -> None:
+    """YOLOE should keep the old ID when both sources can match it."""
+    ball = _detection("ball", (4, 4, 8, 8), 1)
+    moved_ball = _detection("ball", (7, 4, 11, 8), 1)
+    temporal_ball = _detection("ball", (4, 4, 8, 8), 1, source="temporal_ball")
+    scheduler, _, _ = _scheduler(
+        [[ball], [moved_ball]],
+        [{1: ball.mask}],
+        detection_interval=1,
+        reinitialize_cooldown=0,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    second = scheduler.process_frame(
+        frame, 1, supplemental_detections=[temporal_ball]
+    )
+
+    assert second.sources[1] == "yoloe_reinitialized_sam2"
+    assert scheduler.tracks[1].last_detector_frame == 1
+    np.testing.assert_array_equal(
+        scheduler.tracks[1].last_reliable_bbox, moved_ball.bbox
+    )
+
+
+def test_temporal_candidate_cannot_confirm_rejected_ball_propagation() -> None:
+    """B protection should require YOLOE evidence before keeping a mask."""
+    ball = _detection("ball", (4, 4, 8, 8), 1)
+    player = _detection("player", (2, 2, 18, 28), 0)
+    temporal_ball = _detection("ball", (4, 4, 8, 8), 1, source="temporal_ball")
+    scheduler, detector, _ = _scheduler(
+        [[ball, player], [player]],
+        [{1: player.mask, 2: player.mask}],
+        detection_interval=20,
+        propagation_max_area_ratio=4.0,
+        propagation_max_occluder_overlap=0.65,
+        propagation_occluder_check_interval=1,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    occluded = scheduler.process_frame(
+        frame, 1, supplemental_detections=[temporal_ball]
+    )
+
+    assert occluded.keyframe is True
+    assert len(detector.calls) == 2
+    assert 1 not in occluded.observations
+    assert scheduler.tracks[1].lost_frames == 1
+
+
+def test_temporal_match_preserves_yoloe_reliable_history() -> None:
+    """Temporal correction should not become a YOLOE motion reference."""
+    ball = _detection("ball", (4, 4, 8, 8), 1)
+    temporal_ball = _detection(
+        "ball", (8, 4, 12, 8), 1, source="temporal_ball"
+    )
+    scheduler, detector, _ = _scheduler(
+        [[ball]],
+        [{1: ball.mask}],
+        detection_interval=20,
+        reinitialize_cooldown=0,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    corrected = scheduler.process_frame(
+        frame, 1, supplemental_detections=[temporal_ball]
+    )
+
+    assert corrected.keyframe is False
+    assert detector.calls == ["player.ball"]
+    assert corrected.sources[1] == "temporal_ball_reinitialized_sam2"
+    assert scheduler.tracks[1].last_detector_frame == 0
+    assert scheduler.tracks[1].last_reliable_frame == 0
+    np.testing.assert_array_equal(
+        scheduler.tracks[1].last_reliable_bbox, ball.bbox
+    )
 
 
 def test_reordered_detector_results_do_not_swap_group_ids() -> None:
@@ -599,6 +876,68 @@ def test_retired_track_recovers_same_class_within_ttl() -> None:
             for event in scheduler.quality.events
         )
         == 1
+    )
+
+
+def test_temporal_reactivation_reports_source_without_rewriting_history() -> (
+    None
+):
+    """Temporal evidence may restore an ID without becoming YOLOE history."""
+    ball = _detection("ball", (4, 4, 8, 8), 1)
+    temporal_ball = _detection("ball", (5, 4, 9, 8), 1, source="temporal_ball")
+    scheduler, _, _ = _scheduler(
+        [[ball], []],
+        [{}, {1: temporal_ball.mask}],
+        detection_interval=20,
+        max_lost_frames=0,
+        retired_track_ttl=150,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    scheduler.process_frame(frame, 1)
+    recovered = scheduler.process_frame(
+        frame, 2, supplemental_detections=[temporal_ball]
+    )
+
+    assert list(recovered.observations) == [1]
+    assert recovered.sources[1] == "temporal_ball_reactivated_sam2"
+    assert scheduler.tracks[1].last_detector_frame == 0
+    assert scheduler.tracks[1].last_reliable_frame == 0
+    np.testing.assert_array_equal(
+        scheduler.tracks[1].last_reliable_bbox, ball.bbox
+    )
+
+
+def test_yoloe_reactivates_retired_identity_before_temporal_candidate() -> (
+    None
+):
+    """YOLOE should claim a retired ID before supplemental evidence."""
+    ball = _detection("ball", (4, 4, 8, 8), 1)
+    moved_ball = _detection("ball", (7, 4, 11, 8), 1)
+    temporal_ball = _detection("ball", (4, 4, 8, 8), 1, source="temporal_ball")
+    scheduler, _, _ = _scheduler(
+        [[ball], [], [moved_ball]],
+        [{}, {}],
+        detection_interval=20,
+        max_lost_frames=0,
+        retired_track_ttl=150,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    scheduler.process_frame(frame, 0)
+    scheduler.process_frame(frame, 1)
+    recovered = scheduler.process_frame(
+        frame,
+        2,
+        force_detect=True,
+        supplemental_detections=[temporal_ball],
+    )
+
+    assert recovered.sources[1] == "yoloe_reactivated_sam2"
+    assert scheduler.tracks[1].last_detector_frame == 2
+    np.testing.assert_array_equal(
+        scheduler.tracks[1].last_reliable_bbox, moved_ball.bbox
     )
 
 

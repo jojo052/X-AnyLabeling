@@ -29,6 +29,7 @@ class FakeScheduler:
         self.frame_index = -1
         self.starts: list[tuple[str, str]] = []
         self.processed: list[int] = []
+        self.supplemental: list[object] = []
         self.reset_count = 0
 
     def reset(self) -> None:
@@ -46,7 +47,10 @@ class FakeScheduler:
         self.starts.append((sequence_id, text_prompt))
 
     def process_frame(
-        self, frame: object, frame_index: int
+        self,
+        frame: object,
+        frame_index: int,
+        supplemental_detections: object = None,
     ) -> VideoFrameAnnotation:
         """Accept one strictly sequential frame."""
         del frame
@@ -54,6 +58,7 @@ class FakeScheduler:
             raise ValueError("non-sequential frame")
         self.frame_index = frame_index
         self.processed.append(frame_index)
+        self.supplemental.append(supplemental_detections)
         return VideoFrameAnnotation(
             frame_index=frame_index,
             observations={},
@@ -71,9 +76,33 @@ class FakeDetector:
 
     def __init__(self) -> None:
         self.reset_count = 0
+        self.unload_count = 0
 
     def set_auto_labeling_reset_tracker(self) -> None:
         """Record one detector tracker reset."""
+        self.reset_count += 1
+
+    def unload(self) -> None:
+        """Record one detector unload."""
+        self.unload_count += 1
+
+
+class FakeTemporalBall:
+    """Return a configured temporal candidate and record lifecycle calls."""
+
+    def __init__(self, detection: VideoDetection | None = None) -> None:
+        self.detection = detection
+        self.update_count = 0
+        self.reset_count = 0
+
+    def update(self, frame: np.ndarray) -> VideoDetection | None:
+        """Return the configured candidate for one frame."""
+        del frame
+        self.update_count += 1
+        return self.detection
+
+    def reset(self) -> None:
+        """Record a temporal-buffer reset."""
         self.reset_count += 1
 
 
@@ -84,6 +113,8 @@ def _model() -> YOLOESAM2Video:
     model.detector = FakeDetector()
     model._sequence_directory = None
     model._last_filename = None
+    model._autocast_context = None
+    model.temporal_ball = None
     model.replace = True
     model.output_mode = "polygon"
     model.epsilon = 0.001
@@ -269,6 +300,8 @@ def test_annotation_conversion_preserves_identity_and_review_metadata() -> (
 def test_reset_tracker_clears_both_backends_and_sequence_paths() -> None:
     """Reset the scheduler, detector tracker, and wrapper path state."""
     model = _model()
+    temporal = FakeTemporalBall()
+    model.temporal_ball = temporal
     model._sequence_directory = "/frames/clip-a"
     model._last_filename = "/frames/clip-a/frame_001.jpg"
 
@@ -276,8 +309,48 @@ def test_reset_tracker_clears_both_backends_and_sequence_paths() -> None:
 
     assert model.scheduler.reset_count == 1
     assert model.detector.reset_count == 1
+    assert temporal.reset_count == 1
     assert model._sequence_directory is None
     assert model._last_filename is None
+
+
+def test_temporal_candidate_is_forwarded_and_reset_with_sequence(
+    tmp_path: Path,
+) -> None:
+    """The wrapper should reset the causal buffer and pass its candidate."""
+    model = _model()
+    candidate = VideoDetection(
+        bbox=np.asarray((1, 1, 4, 4), dtype=np.float64),
+        label="basketball",
+        score=0.8,
+        class_id=1,
+        source="temporal_ball",
+    )
+    temporal = FakeTemporalBall(candidate)
+    model.temporal_ball = temporal
+    frame = _frame(tmp_path / "frame_0001.jpg")
+
+    model.predict_shapes(object(), frame, "person.basketball", True, 0)
+
+    assert temporal.reset_count == 1
+    assert temporal.update_count == 1
+    forwarded = model.scheduler.supplemental[-1]
+    assert isinstance(forwarded, list)
+    assert forwarded == [candidate]
+
+
+def test_unload_releases_temporal_detector_and_existing_backends() -> None:
+    """Unload should clear all three stateful inference components."""
+    model = _model()
+    temporal = FakeTemporalBall()
+    model.temporal_ball = temporal
+
+    model.unload()
+
+    assert model.scheduler.reset_count == 1
+    assert temporal.reset_count == 1
+    assert model.temporal_ball is None
+    assert model.detector.unload_count == 1
 
 
 def test_bc_config_keeps_generic_detector_defaults() -> None:
@@ -301,3 +374,6 @@ def test_bc_config_keeps_generic_detector_defaults() -> None:
     assert config["propagation_occluder_labels"] == ["person", "player"]
     assert config["propagation_max_occluder_overlap"] == pytest.approx(1.0)
     assert config["retired_track_ttl"] == 150
+    assert config["supplemental_nms_iou_threshold"] == pytest.approx(0.50)
+    assert config["temporal_ball_enabled"] is False
+    assert config["temporal_ball_model_path"] == ""

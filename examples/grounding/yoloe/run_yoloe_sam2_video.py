@@ -101,6 +101,16 @@ def parse_args(
         ),
     )
     parser.add_argument(
+        "--temporal-ball-model",
+        help=(
+            "Optional inference checkpoint created by train_temporal_ball.py. "
+            "Omit this argument to preserve the YOLOE + SAM 2 baseline."
+        ),
+    )
+    parser.add_argument("--temporal-ball-conf", type=float, default=0.25)
+    parser.add_argument("--temporal-ball-label", default="ball")
+    parser.add_argument("--temporal-ball-class-id", type=int, default=1)
+    parser.add_argument(
         "--propagation-guard-labels",
         nargs="+",
         default=["ball", "basketball", "sports ball"],
@@ -144,6 +154,59 @@ def parse_args(
     return parser.parse_args(argv)
 
 
+def _parse_prompt_labels(text_prompt: str) -> list[str]:
+    """Return YOLOE prompt labels in their zero-based runtime order.
+
+    Args:
+        text_prompt (str): Dot- or comma-separated open-vocabulary prompt.
+
+    Returns:
+        list[str]: Non-empty prompt labels in detector class-ID order.
+
+    Raises:
+        ValueError: If the prompt contains no usable labels.
+    """
+    normalized = text_prompt.strip().replace(",", ".")
+    labels = [item.strip() for item in normalized.split(".") if item.strip()]
+    if not labels:
+        raise ValueError("--prompt must contain at least one class label")
+    return labels
+
+
+def _validate_temporal_ball_prompt(args: argparse.Namespace) -> None:
+    """Validate temporal output semantics against the active YOLOE prompt.
+
+    The temporal detector emits a label and class ID into the same scheduler
+    vocabulary as YOLOE. Validation is limited to enabled checkpoint runs so
+    the existing YOLOE and SAM 2 baseline keeps all previous CLI behavior.
+
+    Args:
+        args (argparse.Namespace): Parsed command-line values.
+
+    Raises:
+        ValueError: If the class ID is outside the prompt vocabulary or the
+            temporal label differs from the prompt label at that index.
+    """
+    if not getattr(args, "temporal_ball_model", None):
+        return
+    labels = _parse_prompt_labels(str(args.prompt))
+    class_id = int(getattr(args, "temporal_ball_class_id", 1))
+    if class_id < 0 or class_id >= len(labels):
+        raise ValueError(
+            "--temporal-ball-class-id must be a zero-based index into "
+            f"--prompt when --temporal-ball-model is enabled; got {class_id} "
+            f"for prompt labels {labels}"
+        )
+    temporal_label = str(getattr(args, "temporal_ball_label", "ball"))
+    expected_label = labels[class_id]
+    if temporal_label != expected_label:
+        raise ValueError(
+            "--temporal-ball-label must match the --prompt label at "
+            f"zero-based index {class_id}; expected {expected_label!r}, "
+            f"got {temporal_label!r}"
+        )
+
+
 def build_config(args: argparse.Namespace) -> dict[str, Any]:
     """Build a local-path composite model configuration.
 
@@ -153,6 +216,8 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
     Returns:
         dict[str, Any]: Configuration accepted by ``YOLOESAM2Video``.
     """
+    _validate_temporal_ball_prompt(args)
+    temporal_model = getattr(args, "temporal_ball_model", None)
     class_conf_thresholds = dict(
         getattr(args, "class_conf_threshold", None) or []
     )
@@ -213,6 +278,19 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         "min_model_mask_iou": 0.50,
         "review_merge_gap": 3,
         "mask_fineness": 0.001,
+        "temporal_ball_enabled": bool(temporal_model),
+        "temporal_ball_model_path": (
+            os.path.abspath(temporal_model) if temporal_model else ""
+        ),
+        "temporal_ball_conf_threshold": float(
+            getattr(args, "temporal_ball_conf", 0.25)
+        ),
+        "temporal_ball_label": str(
+            getattr(args, "temporal_ball_label", "ball")
+        ),
+        "temporal_ball_class_id": int(
+            getattr(args, "temporal_ball_class_id", 1)
+        ),
     }
 
 
@@ -408,6 +486,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         ],
         "confidence_threshold": runtime_config["conf_threshold"],
         "class_conf_thresholds": runtime_config["class_conf_thresholds"],
+        "temporal_ball": {
+            "enabled": runtime_config["temporal_ball_enabled"],
+            "checkpoint": (
+                Path(runtime_config["temporal_ball_model_path"]).name
+                if runtime_config["temporal_ball_enabled"]
+                else None
+            ),
+            "confidence_threshold": runtime_config[
+                "temporal_ball_conf_threshold"
+            ],
+            "label": runtime_config["temporal_ball_label"],
+            "class_id": runtime_config["temporal_ball_class_id"],
+        },
         "occlusion_recovery_config": {
             name: runtime_config[name]
             for name in (

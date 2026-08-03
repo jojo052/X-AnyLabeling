@@ -32,6 +32,8 @@ try:
     import torch
     from sam2.build_sam import build_sam2_camera_predictor
 
+    from .temporal_ball import TemporalBallPredictor
+
     YOLOE_SAM2_VIDEO_AVAILABLE = YOLOE_AVAILABLE
 except ImportError:
     YOLOE_SAM2_VIDEO_AVAILABLE = False
@@ -107,6 +109,7 @@ class YOLOESAM2Video(Model):
         self._sequence_directory: Optional[str] = None
         self._last_filename: Optional[str] = None
         self._autocast_context: Optional[Any] = None
+        self.temporal_ball: Optional[TemporalBallPredictor] = None
 
         resolved_paths: dict[str, str] = {}
         for field_name in (
@@ -142,6 +145,28 @@ class YOLOESAM2Video(Model):
         device = self._select_device(
             str(self.config.get("device_type", "cuda"))
         )
+        if bool(self.config.get("temporal_ball_enabled", False)):
+            temporal_path = os.path.abspath(
+                os.path.expanduser(
+                    str(self.config.get("temporal_ball_model_path", ""))
+                )
+            )
+            if not os.path.isfile(temporal_path):
+                raise FileNotFoundError(
+                    "temporal_ball_model_path is required when the temporal "
+                    "basketball branch is enabled"
+                )
+            self.temporal_ball = TemporalBallPredictor(
+                temporal_path,
+                device=device,
+                confidence_threshold=float(
+                    self.config.get("temporal_ball_conf_threshold", 0.25)
+                ),
+                label=str(
+                    self.config.get("temporal_ball_label", "basketball")
+                ),
+                class_id=int(self.config.get("temporal_ball_class_id", 1)),
+            )
         apply_postprocessing = bool(
             self.config.get("sam2_apply_postprocessing", device.type != "cpu")
         )
@@ -232,6 +257,9 @@ class YOLOESAM2Video(Model):
             ),
             reactivation_time_penalty=float(
                 self.config.get("reactivation_time_penalty", 0.50)
+            ),
+            supplemental_nms_iou_threshold=float(
+                self.config.get("supplemental_nms_iou_threshold", 0.50)
             ),
             duplicate_mask_iou_threshold=float(
                 self.config.get("duplicate_mask_iou_threshold", 0.92)
@@ -347,6 +375,8 @@ class YOLOESAM2Video(Model):
         self.detector.set_auto_labeling_reset_tracker()
         self._sequence_directory = None
         self._last_filename = None
+        if self.temporal_ball is not None:
+            self.temporal_ball.reset()
 
     @staticmethod
     def _frame_name_parts(filename: str) -> Optional[tuple[str, int]]:
@@ -437,6 +467,8 @@ class YOLOESAM2Video(Model):
 
             if restart_sequence:
                 self.scheduler.start_sequence(sequence_directory, prompt)
+                if self.temporal_ball is not None:
+                    self.temporal_ball.reset()
                 self._sequence_directory = sequence_directory
                 current_index = 0
             else:
@@ -445,7 +477,19 @@ class YOLOESAM2Video(Model):
                     if explicit_index is None
                     else explicit_index
                 )
-            annotation = self.scheduler.process_frame(frame, current_index)
+            temporal_detection = (
+                self.temporal_ball.update(frame)
+                if self.temporal_ball is not None
+                else None
+            )
+            if temporal_detection is None:
+                annotation = self.scheduler.process_frame(frame, current_index)
+            else:
+                annotation = self.scheduler.process_frame(
+                    frame,
+                    current_index,
+                    supplemental_detections=[temporal_detection],
+                )
             self._last_filename = normalized_filename
             shapes = self._annotation_to_shapes(annotation)
             metadata = self._annotation_metadata(annotation)
@@ -578,6 +622,9 @@ class YOLOESAM2Video(Model):
     def unload(self) -> None:
         """Release both model backends and their temporal state."""
         self.scheduler.reset()
+        if self.temporal_ball is not None:
+            self.temporal_ball.reset()
+            self.temporal_ball = None
         self.detector.unload()
         if self._autocast_context is not None:
             self._autocast_context.__exit__(None, None, None)

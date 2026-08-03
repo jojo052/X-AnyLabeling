@@ -1,0 +1,21 @@
+{
+  "ball_class_id": 0,
+  "sequences": [
+    {
+      "id": "train-video-001",
+      "video_id": "train-video-001",
+      "split": "train",
+      "video": "data/train-video-001.mp4",
+      "labels": "data/train-video-001/labels",
+      "events": ["data/train-video-001.events.jsonl"]
+    },
+    {
+      "id": "validation-video-001",
+      "video_id": "validation-video-001",
+      "split": "validation",
+      "video": "data/validation-video-001.mp4",
+      "labels": "data/validation-video-001/labels",
+      "events": ["data/validation-video-001.events.jsonl"]
+    }
+  ]
+}
