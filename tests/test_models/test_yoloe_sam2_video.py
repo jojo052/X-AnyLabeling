@@ -164,6 +164,71 @@ def test_repeating_or_reversing_interactive_frame_restarts_sequence(
     assert len(model.scheduler.starts) == 3
 
 
+@pytest.mark.parametrize(
+    ("relative_paths", "artificial_indices", "expected_indices"),
+    [
+        (
+            ["frame_0001.jpg", "frame_0003.jpg"],
+            [0, 1],
+            [0, 0],
+        ),
+        (
+            ["frame_0002.jpg", "frame_0001.jpg"],
+            [0, 1],
+            [0, 0],
+        ),
+        (
+            [
+                "clip_a/frame_0001.jpg",
+                "clip_a/frame_0002.jpg",
+                "clip_b/frame_0001.jpg",
+            ],
+            [0, 1, 2],
+            [0, 1, 0],
+        ),
+        (
+            [
+                "clip/practice_a_0001.jpg",
+                "clip/practice_b_0002.jpg",
+            ],
+            [0, 1],
+            [0, 0],
+        ),
+        (
+            ["clip/alpha.jpg", "clip/beta.jpg", "clip/gamma.jpg"],
+            [0, 1, 2],
+            [0, 1, 2],
+        ),
+    ],
+    ids=[
+        "numeric-gap",
+        "reverse-order",
+        "directory-change",
+        "filename-prefix-change",
+        "unparseable-fallback",
+    ],
+)
+def test_explicit_frame_index_does_not_bypass_filename_sequence_boundaries(
+    tmp_path: Path,
+    relative_paths: list[str],
+    artificial_indices: list[int],
+    expected_indices: list[int],
+) -> None:
+    """Resolve sequence frames from filenames before artificial indices."""
+    model = _model()
+    frames = []
+    for relative_path in relative_paths:
+        path = tmp_path / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frames.append(_frame(path))
+
+    for artificial_index, frame in zip(artificial_indices, frames):
+        model.predict_shapes(object(), frame, "player", True, artificial_index)
+
+    assert model.scheduler.processed == expected_indices
+    assert len(model.scheduler.starts) == expected_indices.count(0)
+
+
 def test_annotation_conversion_preserves_identity_and_review_metadata() -> (
     None
 ):
@@ -301,7 +366,11 @@ def test_bc_config_keeps_generic_detector_defaults() -> None:
     assert config["input_width"] == 640
     assert config["conf_threshold"] == pytest.approx(0.25)
     assert config["class_conf_thresholds"] == {}
-    assert config["propagation_guard_labels"] == ["ball", "basketball"]
+    assert config["propagation_guard_labels"] == [
+        "ball",
+        "basketball",
+        "sports ball",
+    ]
     assert config["propagation_occluder_labels"] == ["person", "player"]
     assert config["propagation_max_occluder_overlap"] == pytest.approx(1.0)
     assert config["retired_track_ttl"] == 150

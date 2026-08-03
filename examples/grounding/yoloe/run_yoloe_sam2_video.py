@@ -9,7 +9,7 @@ import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional, Sequence
 
 import cv2
 from PyQt6.QtCore import QCoreApplication
@@ -25,8 +25,45 @@ from anylabeling.services.auto_labeling.yoloe_sam2_video import (
 )
 
 
-def parse_args() -> argparse.Namespace:
+def _parse_class_conf_threshold(value: str) -> tuple[str, float]:
+    """Parse one repeatable ``LABEL=CONFIDENCE`` CLI value.
+
+    Args:
+        value (str): Class label and threshold separated by ``=``.
+
+    Returns:
+        tuple[str, float]: Normalized label and confidence threshold.
+
+    Raises:
+        argparse.ArgumentTypeError: If the value is malformed or out of range.
+    """
+    label, separator, threshold_text = value.rpartition("=")
+    label = label.strip()
+    if not separator or not label or not threshold_text.strip():
+        raise argparse.ArgumentTypeError(
+            "class thresholds must use LABEL=CONFIDENCE"
+        )
+    try:
+        threshold = float(threshold_text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "class confidence must be a number"
+        ) from error
+    if not 0.0 <= threshold <= 1.0:
+        raise argparse.ArgumentTypeError(
+            "class confidence must be in the range [0, 1]"
+        )
+    return label, threshold
+
+
+def parse_args(
+    argv: Optional[Sequence[str]] = None,
+) -> argparse.Namespace:
     """Parse command-line arguments.
+
+    Args:
+        argv (Optional[Sequence[str]]): Explicit arguments for callers and
+            tests, or ``None`` to read the process command line.
 
     Returns:
         argparse.Namespace: Validated command-line values.
@@ -48,9 +85,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--max-frames", type=int, default=180)
     parser.add_argument("--redetect-interval", type=int, default=15)
+    parser.add_argument("--max-lost-frames", type=int, default=10)
     parser.add_argument("--input-size", type=int, default=640)
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--iou", type=float, default=0.70)
+    parser.add_argument(
+        "--class-conf-threshold",
+        action="append",
+        default=[],
+        type=_parse_class_conf_threshold,
+        metavar="LABEL=CONFIDENCE",
+        help=(
+            "Repeat for class-specific YOLOE thresholds. Labels containing "
+            "spaces should be quoted."
+        ),
+    )
     parser.add_argument(
         "--temporal-ball-model",
         help=(
@@ -64,7 +113,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--propagation-guard-labels",
         nargs="+",
-        default=["ball", "basketball"],
+        default=["ball", "basketball", "sports ball"],
     )
     parser.add_argument(
         "--propagation-max-area-ratio", type=float, default=6.0
@@ -102,7 +151,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output-mode", choices=("polygon", "rectangle"), default="polygon"
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def build_config(args: argparse.Namespace) -> dict[str, Any]:
@@ -115,6 +164,9 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         dict[str, Any]: Configuration accepted by ``YOLOESAM2Video``.
     """
     temporal_model = getattr(args, "temporal_ball_model", None)
+    class_conf_thresholds = dict(
+        getattr(args, "class_conf_threshold", None) or []
+    )
     return {
         "type": "yoloe_sam2_video",
         "name": "yoloe_11s_sam2_tiny_video-cli",
@@ -129,7 +181,7 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         "input_width": args.input_size,
         "iou_threshold": args.iou,
         "conf_threshold": args.conf,
-        "class_conf_thresholds": {},
+        "class_conf_thresholds": class_conf_thresholds,
         "max_det": 1000,
         "redetect_interval": args.redetect_interval,
         "association_iou_threshold": 0.30,
@@ -139,7 +191,7 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         "reinitialize_mask_iou_threshold": 0.50,
         "reinitialize_cooldown": 3,
         "drift_patience": 1,
-        "max_lost_frames": 10,
+        "max_lost_frames": args.max_lost_frames,
         "propagation_guard_labels": args.propagation_guard_labels,
         "propagation_max_area_ratio": args.propagation_max_area_ratio,
         "propagation_max_center_jump": args.propagation_max_center_jump,
@@ -378,6 +430,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             runtime_config["input_height"],
             runtime_config["input_width"],
         ],
+        "confidence_threshold": runtime_config["conf_threshold"],
+        "class_conf_thresholds": runtime_config["class_conf_thresholds"],
         "temporal_ball": {
             "enabled": runtime_config["temporal_ball_enabled"],
             "checkpoint": (
@@ -394,6 +448,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "occlusion_recovery_config": {
             name: runtime_config[name]
             for name in (
+                "max_lost_frames",
                 "propagation_guard_labels",
                 "propagation_max_area_ratio",
                 "propagation_max_center_jump",

@@ -30,6 +30,7 @@ max_lost_frames: 10
 propagation_guard_labels:
   - ball
   - basketball
+  - sports ball
 propagation_max_area_ratio: 6.0
 propagation_max_center_jump: 5.0
 propagation_occluder_labels:

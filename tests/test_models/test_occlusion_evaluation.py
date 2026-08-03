@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from anylabeling.services.auto_labeling.occlusion_evaluation import (
+    OcclusionEvent,
     evaluate_occlusion_events,
     load_occlusion_events,
 )
@@ -256,3 +257,71 @@ def test_segmentation_rows_are_rejected_in_detection_evaluation(
             image_width=100,
             image_height=100,
         )
+
+
+def test_retired_ttl_starts_after_lost_frame_grace(tmp_path: Path) -> None:
+    """Evaluator eligibility should match scheduler retirement timing."""
+    predictions = tmp_path / "predictions"
+    truths = tmp_path / "truths"
+    predictions.mkdir()
+    truths.mkdir()
+    events = [
+        OcclusionEvent(
+            event_id="at_ttl",
+            video_id="010",
+            last_visible_frame=0,
+            first_missing_frame=1,
+            reappear_frame=13,
+            same_ball=True,
+            disappear_reason="person_occlusion",
+            review_status="confirmed",
+        ),
+        OcclusionEvent(
+            event_id="after_ttl",
+            video_id="010",
+            last_visible_frame=20,
+            first_missing_frame=21,
+            reappear_frame=34,
+            same_ball=True,
+            disappear_reason="person_occlusion",
+            review_status="confirmed",
+        ),
+    ]
+
+    result = evaluate_occlusion_events(
+        events,
+        predictions,
+        truths,
+        retired_track_ttl=2,
+        max_lost_frames=10,
+    )
+
+    assert result["max_lost_frames"] == 10
+    assert result["events"][0]["missing_frames"] == 12
+    assert result["events"][0]["retired_age_at_reappearance"] == 2
+    assert result["events"][0]["within_retired_track_ttl"] is True
+    assert result["events"][1]["missing_frames"] == 13
+    assert result["events"][1]["retired_age_at_reappearance"] == 3
+    assert result["events"][1]["within_retired_track_ttl"] is False
+
+
+def test_multiple_video_ids_require_separate_evaluations(
+    tmp_path: Path,
+) -> None:
+    """One prediction directory cannot silently serve multiple videos."""
+    events = [
+        OcclusionEvent(
+            event_id=f"{video_id}_event",
+            video_id=video_id,
+            last_visible_frame=0,
+            first_missing_frame=1,
+            reappear_frame=2,
+            same_ball=True,
+            disappear_reason="person_occlusion",
+            review_status="confirmed",
+        )
+        for video_id in ("010", "001")
+    ]
+
+    with pytest.raises(ValueError, match="events span multiple videos"):
+        evaluate_occlusion_events(events, tmp_path, tmp_path)

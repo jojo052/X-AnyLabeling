@@ -287,6 +287,50 @@ class TestSequenceState(unittest.TestCase):
         )
         self.assertEqual(len(state.review_segments), 1)
 
+    def test_recorded_track_break_reports_tail_and_later_independent_gap(
+        self,
+    ) -> None:
+        """A scheduler break should suppress only its reported interval."""
+        thresholds = QualityThresholds(
+            min_bbox_iou=0.0,
+            min_mask_iou=0.0,
+            max_area_ratio=10.0,
+            max_center_jump=10.0,
+            max_missing_frames=1,
+        )
+        state = SequenceState(thresholds=thresholds)
+        track_id = state.register_track(0, make_detection())
+        state.record_event(
+            QualityEvent(
+                QUALITY_TRACK_BREAK,
+                1,
+                2,
+                track_id,
+                0.5,
+                {"missing_frames": 2},
+            )
+        )
+
+        first_reappearance = state.update_track(track_id, 5, make_detection())
+        second_reappearance = state.update_track(track_id, 9, make_detection())
+
+        first_tail = next(
+            event
+            for event in first_reappearance
+            if event.event_type == QUALITY_TRACK_BREAK
+        )
+        self.assertEqual(
+            (first_tail.start_frame, first_tail.end_frame), (3, 4)
+        )
+        second_break = next(
+            event
+            for event in second_reappearance
+            if event.event_type == QUALITY_TRACK_BREAK
+        )
+        self.assertEqual(
+            (second_break.start_frame, second_break.end_frame), (6, 8)
+        )
+
     def test_track_history_is_bounded_by_jitter_window(self) -> None:
         """Quality state should not retain masks for the whole video."""
         thresholds = QualityThresholds(

@@ -36,6 +36,7 @@ from anylabeling.services.auto_labeling.temporal_ball import (
     load_manifest,
     load_video_frames,
     save_temporal_checkpoint,
+    temporal_ball_detection_scores,
     temporal_ball_loss,
 )
 
@@ -68,6 +69,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--center-radius", type=float, default=0.05)
     parser.add_argument(
+        "--confidence-threshold",
+        type=float,
+        default=0.25,
+        help=(
+            "Minimum P(visible) times peak heatmap probability counted as "
+            "a validation detection."
+        ),
+    )
+    parser.add_argument(
         "--train-samples-per-epoch",
         type=int,
         help=(
@@ -92,6 +102,24 @@ def resolve_path(value: str, base: Path) -> Path:
     return path.resolve() if path.is_absolute() else (base / path).resolve()
 
 
+def _semantic_video_id(sequence: dict[str, Any]) -> str:
+    """Return the event-level video identity for a manifest sequence.
+
+    Args:
+        sequence (dict[str, Any]): One manifest sequence entry.
+
+    Returns:
+        str: Explicit ``video_id`` or the sequence ID fallback.
+
+    Raises:
+        ValueError: If the resolved identity is empty.
+    """
+    video_id = str(sequence.get("video_id", sequence.get("id", ""))).strip()
+    if not video_id:
+        raise ValueError("every manifest sequence needs a non-empty video_id")
+    return video_id
+
+
 def repository_revision() -> Optional[str]:
     """Read the current Git revision without requiring a clean worktree.
 
@@ -110,13 +138,20 @@ def repository_revision() -> Optional[str]:
 
 
 def validate_whole_video_splits(
-    manifest: dict[str, Any], manifest_root: Path
-) -> None:
+    manifest: dict[str, Any],
+    manifest_root: Path,
+    video_fingerprints: Optional[dict[Path, dict[str, str | int]]] = None,
+) -> dict[Path, dict[str, str | int]]:
     """Reject manifests that place one video in multiple data splits.
 
     Args:
         manifest (dict[str, Any]): Parsed dataset manifest.
         manifest_root (Path): Directory used to resolve relative paths.
+        video_fingerprints (Optional[dict]): Previously computed video hashes.
+
+    Returns:
+        dict[Path, dict[str, str | int]]: Video fingerprints keyed by resolved
+        path so later dataset fingerprinting can reuse them.
 
     Raises:
         ValueError: If IDs repeat, splits are invalid, or a video leaks across
@@ -124,6 +159,7 @@ def validate_whole_video_splits(
     """
     ids: set[str] = set()
     resource_splits: dict[tuple[str, Path], str] = {}
+    video_id_splits: dict[str, str] = {}
     for sequence in manifest["sequences"]:
         sequence_id = str(sequence.get("id", "")).strip()
         if not sequence_id:
@@ -134,6 +170,17 @@ def validate_whole_video_splits(
         split = str(sequence.get("split", "train"))
         if split not in {"train", "validation"}:
             raise ValueError("sequence split must be train or validation")
+        video_id = _semantic_video_id(sequence)
+        previous_video_id_split = video_id_splits.get(video_id)
+        if (
+            previous_video_id_split is not None
+            and previous_video_id_split != split
+        ):
+            raise ValueError(
+                f"video_id appears in both {previous_video_id_split} and "
+                f"{split}: {video_id}"
+            )
+        video_id_splits[video_id] = split
         resources: dict[str, list[str]] = {
             "video": [str(sequence["video"])],
             "labels": [str(sequence["labels"])],
@@ -154,6 +201,175 @@ def validate_whole_video_splits(
                     )
                 resource_splits[key] = split
 
+    resolved_video_fingerprints = (
+        video_fingerprints
+        if video_fingerprints is not None
+        else _fingerprint_manifest_videos(manifest, manifest_root)
+    )
+    content_splits: dict[str, str] = {}
+    for sequence in manifest["sequences"]:
+        split = str(sequence.get("split", "train"))
+        video = resolve_path(str(sequence["video"]), manifest_root)
+        digest = str(resolved_video_fingerprints[video]["sha256"])
+        previous_split = content_splits.get(digest)
+        if previous_split is not None and previous_split != split:
+            raise ValueError(
+                f"video content appears in both {previous_split} and "
+                f"{split}: sha256={digest}"
+            )
+        content_splits[digest] = split
+    return resolved_video_fingerprints
+
+
+def _file_fingerprint(path: Path) -> dict[str, str | int]:
+    """Hash one referenced file without retaining its source path.
+
+    Args:
+        path (Path): File to read.
+
+    Returns:
+        dict[str, str | int]: SHA-256 digest and byte count.
+
+    Raises:
+        FileNotFoundError: If the referenced path is not a regular file.
+    """
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"referenced data file does not exist: {path.name}"
+        )
+    digest = hashlib.sha256()
+    byte_count = 0
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+            byte_count += len(chunk)
+    return {"sha256": digest.hexdigest(), "bytes": byte_count}
+
+
+def _fingerprint_manifest_videos(
+    manifest: dict[str, Any], manifest_root: Path
+) -> dict[Path, dict[str, str | int]]:
+    """Hash every distinct resolved video path exactly once.
+
+    Args:
+        manifest (dict[str, Any]): Parsed dataset manifest.
+        manifest_root (Path): Directory used to resolve manifest paths.
+
+    Returns:
+        dict[Path, dict[str, str | int]]: File metadata keyed by resolved path.
+    """
+    fingerprints: dict[Path, dict[str, str | int]] = {}
+    for sequence in manifest["sequences"]:
+        video = resolve_path(str(sequence["video"]), manifest_root)
+        if video not in fingerprints:
+            fingerprints[video] = _file_fingerprint(video)
+    return fingerprints
+
+
+def fingerprint_manifest_resources(
+    manifest: dict[str, Any],
+    manifest_root: Path,
+    video_fingerprints: Optional[dict[Path, dict[str, str | int]]] = None,
+) -> dict[str, Any]:
+    """Fingerprint every video, label file, and event file in a manifest.
+
+    Absolute source paths are used only to read data. The returned metadata
+    contains one aggregate digest and non-identifying resource counts.
+
+    Args:
+        manifest (dict[str, Any]): Parsed dataset manifest.
+        manifest_root (Path): Directory used to resolve manifest paths.
+        video_fingerprints (Optional[dict]): Previously computed video hashes.
+
+    Returns:
+        dict[str, Any]: Versioned SHA-256 fingerprint metadata.
+
+    Raises:
+        ValueError: If a referenced label path is not a directory.
+    """
+    sequence_records: list[dict[str, Any]] = []
+    file_counts = {"videos": 0, "labels": 0, "events": 0}
+    videos_by_split: dict[str, list[dict[str, str | int]]] = {}
+    total_bytes = 0
+    resolved_video_fingerprints = (
+        video_fingerprints
+        if video_fingerprints is not None
+        else _fingerprint_manifest_videos(manifest, manifest_root)
+    )
+    for sequence in manifest["sequences"]:
+        video = resolve_path(str(sequence["video"]), manifest_root)
+        video_record = resolved_video_fingerprints[video]
+        split = str(sequence.get("split", "train"))
+        videos_by_split.setdefault(split, []).append(dict(video_record))
+        file_counts["videos"] += 1
+        total_bytes += int(video_record["bytes"])
+
+        label_root = resolve_path(str(sequence["labels"]), manifest_root)
+        if not label_root.is_dir():
+            raise ValueError(
+                f"referenced labels are not a directory: {label_root.name}"
+            )
+        label_records: list[dict[str, Any]] = []
+        label_paths = sorted(
+            (path for path in label_root.rglob("*") if path.is_file()),
+            key=lambda path: path.relative_to(label_root).as_posix(),
+        )
+        for label_path in label_paths:
+            record = {
+                "name": label_path.relative_to(label_root).as_posix(),
+                **_file_fingerprint(label_path),
+            }
+            label_records.append(record)
+            file_counts["labels"] += 1
+            total_bytes += int(record["bytes"])
+
+        event_values = sequence.get("events", [])
+        if isinstance(event_values, str):
+            event_values = [event_values]
+        event_records = []
+        for value in event_values:
+            record = _file_fingerprint(resolve_path(str(value), manifest_root))
+            event_records.append(record)
+            file_counts["events"] += 1
+            total_bytes += int(record["bytes"])
+
+        sequence_records.append(
+            {
+                "split": split,
+                "video_id": _semantic_video_id(sequence),
+                "video": video_record,
+                "labels": label_records,
+                "events": event_records,
+            }
+        )
+
+    canonical_records = sorted(
+        sequence_records,
+        key=lambda record: json.dumps(
+            record, sort_keys=True, separators=(",", ":")
+        ),
+    )
+    canonical_payload = json.dumps(
+        {"version": 1, "sequences": canonical_records},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    auditable_videos = {
+        split: sorted(
+            records,
+            key=lambda record: (str(record["sha256"]), int(record["bytes"])),
+        )
+        for split, records in sorted(videos_by_split.items())
+    }
+    return {
+        "algorithm": "sha256",
+        "version": 1,
+        "sha256": hashlib.sha256(canonical_payload).hexdigest(),
+        "files": file_counts,
+        "bytes": total_bytes,
+        "video_files_by_split": auditable_videos,
+    }
+
 
 def _has_valid_supervision(target: BallFrameTarget) -> bool:
     """Return whether a frame target is safe to use for loss computation.
@@ -171,6 +387,9 @@ def build_datasets(
     manifest_path: Path,
     image_size: int,
     window_size: int,
+    *,
+    manifest: Optional[dict[str, Any]] = None,
+    video_fingerprints: Optional[dict[Path, dict[str, str | int]]] = None,
 ) -> tuple[
     ConcatDataset,
     ConcatDataset,
@@ -188,6 +407,8 @@ def build_datasets(
         manifest_path (Path): Dataset manifest.
         image_size (int): Square temporal-model input size.
         window_size (int): Consecutive causal frames per sample.
+        manifest (Optional[dict[str, Any]]): Already loaded manifest data.
+        video_fingerprints (Optional[dict]): Previously computed video hashes.
 
     Returns:
         tuple: Train dataset, validation dataset, train visibility targets,
@@ -196,9 +417,13 @@ def build_datasets(
     Raises:
         ValueError: If either split has no valid supervised target.
     """
-    manifest = load_manifest(manifest_path)
+    manifest = load_manifest(manifest_path) if manifest is None else manifest
     root = manifest_path.parent
-    validate_whole_video_splits(manifest, root)
+    validate_whole_video_splits(
+        manifest,
+        root,
+        video_fingerprints=video_fingerprints,
+    )
     config = config_for_scale("tiny", window_size, image_size)
     train_sets: list[Dataset[dict[str, torch.Tensor]]] = []
     validation_sets: list[Dataset[dict[str, torch.Tensor]]] = []
@@ -224,7 +449,7 @@ def build_datasets(
                 sequence.get("ball_class_id", default_ball_class)
             ),
             event_paths=events,
-            expected_video_id=str(sequence.get("video_id", sequence["id"])),
+            expected_video_id=_semantic_video_id(sequence),
         )
         dataset = TemporalBallWindowDataset(
             frames, targets, config, causal=True
@@ -334,6 +559,7 @@ def evaluate(
     loader: DataLoader,
     device: torch.device,
     center_radius: float,
+    confidence_threshold: float = 0.25,
 ) -> dict[str, float | int | None]:
     """Measure loss, visibility accuracy, and visible center recall.
 
@@ -342,6 +568,7 @@ def evaluate(
         loader (DataLoader): Whole-video validation loader.
         device (torch.device): Evaluation device.
         center_radius (float): Normalized center-error hit radius.
+        confidence_threshold (float): Deployment detection-score threshold.
 
     Returns:
         dict[str, float | int | None]: Aggregate validation metrics.
@@ -370,8 +597,9 @@ def evaluate(
                 outputs["box"][visible, :2] - batch["box"][visible, :2],
                 dim=-1,
             )
-            predicted_visible = visibility[visible] == VISIBILITY_VISIBLE
-            hits = predicted_visible & (errors <= center_radius)
+            detection_scores = temporal_ball_detection_scores(outputs)
+            emitted = detection_scores[visible] >= confidence_threshold
+            hits = emitted & (errors <= center_radius)
             visible_count += int(visible.sum())
             visible_detected += int(hits.sum())
             center_error_sum += float(errors.sum())
@@ -382,6 +610,7 @@ def evaluate(
         "samples": samples,
         "visibility_accuracy": visibility_correct / samples,
         "visible_frames": visible_count,
+        "confidence_threshold": confidence_threshold,
         "visible_center_recall": (
             visible_detected / visible_count if visible_count else None
         ),
@@ -418,6 +647,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     device = torch.device(requested_device)
     manifest_path = Path(args.manifest).expanduser().resolve()
     manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    manifest = load_manifest(manifest_path)
+    video_fingerprints = validate_whole_video_splits(
+        manifest, manifest_path.parent
+    )
+    dataset_fingerprint = fingerprint_manifest_resources(
+        manifest,
+        manifest_path.parent,
+        video_fingerprints=video_fingerprints,
+    )
+    confidence_threshold = float(getattr(args, "confidence_threshold", 0.25))
     (
         train_dataset,
         validation_dataset,
@@ -425,7 +664,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         counts,
         frame_counts,
         ignored_counts,
-    ) = build_datasets(manifest_path, args.image_size, args.window_size)
+    ) = build_datasets(
+        manifest_path,
+        args.image_size,
+        args.window_size,
+        manifest=manifest,
+        video_fingerprints=video_fingerprints,
+    )
     config = config_for_scale(args.scale, args.window_size, args.image_size)
     model = TemporalBallTransformer(config).to(device)
     train_loader = DataLoader(
@@ -466,6 +711,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "weight_decay": args.weight_decay,
         "train_samples_per_epoch": args.train_samples_per_epoch,
         "center_radius": args.center_radius,
+        "confidence_threshold": confidence_threshold,
         "seed": args.seed,
     }
     git_revision = repository_revision()
@@ -488,7 +734,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if not seen:
             raise ValueError("training split contains no supervised samples")
         validation = evaluate(
-            model, validation_loader, device, args.center_radius
+            model,
+            validation_loader,
+            device,
+            args.center_radius,
+            confidence_threshold,
         )
         row = {
             "epoch": epoch,
@@ -510,6 +760,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "optimizer_state_included": False,
                     "manifest_name": manifest_path.name,
                     "manifest_sha256": manifest_sha256,
+                    "dataset_fingerprint": dataset_fingerprint,
                     "git_revision": git_revision,
                     "training_config": training_config,
                 },
@@ -533,6 +784,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "device": str(device),
         "manifest_name": manifest_path.name,
         "manifest_sha256": manifest_sha256,
+        "dataset_fingerprint": dataset_fingerprint,
         "git_revision": git_revision,
         "training_config": training_config,
         "history": history,

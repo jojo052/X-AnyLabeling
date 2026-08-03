@@ -623,6 +623,26 @@ def temporal_ball_loss(
     }
 
 
+def temporal_ball_detection_scores(
+    outputs: dict[str, torch.Tensor],
+) -> torch.Tensor:
+    """Compute the confidence used to emit temporal ball detections.
+
+    Args:
+        outputs (dict[str, torch.Tensor]): Batched model predictions.
+
+    Returns:
+        torch.Tensor: Per-sample ``P(visible) * max(P(heatmap))`` scores.
+    """
+    visible_probability = outputs["visibility_logits"].softmax(-1)[
+        :, VISIBILITY_VISIBLE
+    ]
+    heatmap_probability = (
+        outputs["heatmap_logits"].sigmoid().flatten(start_dim=1).amax(dim=1)
+    )
+    return visible_probability * heatmap_probability
+
+
 class TemporalBallPredictor:
     """Causal frame-buffered inference wrapper for scheduler fusion."""
 
@@ -680,9 +700,7 @@ class TemporalBallPredictor:
         tensor = torch.from_numpy(np.stack(self.frames).copy()).float() / 255.0
         tensor = tensor.permute(0, 3, 1, 2).unsqueeze(0).to(self.device)
         outputs = self.model(tensor)
-        visible_probability = outputs["visibility_logits"].softmax(-1)[0, 0]
-        heatmap_probability = outputs["heatmap_logits"].sigmoid().amax()
-        score = float((visible_probability * heatmap_probability).cpu())
+        score = float(temporal_ball_detection_scores(outputs)[0].cpu())
         if score < self.confidence_threshold:
             return None
         cx, cy, width, height = outputs["box"][0].detach().cpu().tolist()
@@ -759,5 +777,6 @@ __all__ = [
     "load_manifest",
     "load_video_frames",
     "save_temporal_checkpoint",
+    "temporal_ball_detection_scores",
     "temporal_ball_loss",
 ]

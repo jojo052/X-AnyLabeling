@@ -33,6 +33,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ball-class-id", type=int, default=0)
     parser.add_argument("--match-iou", type=float, default=0.10)
     parser.add_argument("--retired-track-ttl", type=int, default=150)
+    parser.add_argument("--max-lost-frames", type=int, default=10)
     return parser.parse_args()
 
 
@@ -52,6 +53,7 @@ def main() -> None:
         ball_class_id=args.ball_class_id,
         match_iou=args.match_iou,
         retired_track_ttl=args.retired_track_ttl,
+        max_lost_frames=args.max_lost_frames,
     )
     text = json.dumps(result, ensure_ascii=False, indent=2)
     if args.output:

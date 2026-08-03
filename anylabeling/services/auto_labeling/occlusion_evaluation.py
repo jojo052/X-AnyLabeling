@@ -116,6 +116,7 @@ def evaluate_occlusion_events(
     ball_class_id: int = 0,
     match_iou: float = 0.10,
     retired_track_ttl: int = 150,
+    max_lost_frames: int = 10,
 ) -> dict[str, Any]:
     """Measure detector recall, ID recovery, and hidden-frame pollution.
 
@@ -128,14 +129,31 @@ def evaluate_occlusion_events(
         ball_class_id (int): YOLO class ID for the visible basketball.
         match_iou (float): Minimum prediction-to-truth box IoU.
         retired_track_ttl (int): Configured ID recovery window in frames.
+        max_lost_frames (int): Missing-frame grace before track retirement.
 
     Returns:
         dict[str, Any]: Aggregate, reason-level, and event-level metrics.
+
+    Raises:
+        ValueError: If events span videos or recovery limits are negative.
     """
+    event_list = list(events)
+    video_ids = {event.video_id for event in event_list}
+    if len(video_ids) > 1:
+        raise ValueError(
+            "events span multiple videos but prediction_dir and "
+            "ground_truth_dir each identify only one video; evaluate each "
+            "video separately"
+        )
+    if retired_track_ttl < 0:
+        raise ValueError("retired_track_ttl must be non-negative")
+    if max_lost_frames < 0:
+        raise ValueError("max_lost_frames must be non-negative")
+
     prediction_root = Path(prediction_dir)
     truth_root = Path(ground_truth_dir)
     rows: list[dict[str, Any]] = []
-    for event in events:
+    for event in event_list:
         before_id, before_iou, before_selection = _matched_track(
             prediction_root,
             truth_root,
@@ -167,12 +185,16 @@ def evaluate_occlusion_events(
         identity_recovered: Optional[bool] = None
         if before_id is not None and after_id is not None:
             identity_recovered = before_id == after_id
+        retired_age_at_reappearance = max(
+            0, event.missing_frames - max_lost_frames
+        )
         rows.append(
             {
                 **asdict(event),
                 "missing_frames": event.missing_frames,
+                "retired_age_at_reappearance": retired_age_at_reappearance,
                 "within_retired_track_ttl": (
-                    event.missing_frames <= retired_track_ttl
+                    retired_age_at_reappearance <= retired_track_ttl
                 ),
                 "last_visible_track_id": before_id,
                 "last_visible_match_iou": before_iou,
@@ -193,6 +215,7 @@ def evaluate_occlusion_events(
     return {
         "event_count": len(rows),
         "retired_track_ttl": retired_track_ttl,
+        "max_lost_frames": max_lost_frames,
         "match_iou": match_iou,
         "overall": _summarize(rows),
         "by_reason": {

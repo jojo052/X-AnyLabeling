@@ -14,9 +14,12 @@ torch = pytest.importorskip("torch")
 
 from anylabeling.services.auto_labeling.temporal_ball import (
     TemporalBallPredictor,
+    VISIBILITY_VISIBLE,
 )
 from examples.grounding.yoloe.run_temporal_ball_scaling import run_grid
 from examples.grounding.yoloe.train_temporal_ball import (
+    evaluate,
+    fingerprint_manifest_resources,
     train,
     validate_whole_video_splits,
 )
@@ -140,6 +143,7 @@ def _training_args(manifest: Path, output: Path) -> Namespace:
         num_workers=0,
         seed=5,
         center_radius=0.25,
+        confidence_threshold=0.25,
         train_samples_per_epoch=2,
     )
 
@@ -157,7 +161,22 @@ def test_temporal_training_checkpoint_and_scaling_grid(tmp_path: Path) -> None:
     assert summary["ignored_supervision"] == {"train": 1, "validation": 1}
     payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
     assert payload["metadata"]["manifest_sha256"] == summary["manifest_sha256"]
+    assert (
+        payload["metadata"]["dataset_fingerprint"]
+        == summary["dataset_fingerprint"]
+    )
     assert payload["metadata"]["training_config"]["scale"] == "tiny"
+    assert summary["dataset_fingerprint"]["files"] == {
+        "videos": 2,
+        "labels": 4,
+        "events": 2,
+    }
+    videos_by_split = summary["dataset_fingerprint"]["video_files_by_split"]
+    assert set(videos_by_split) == {"train", "validation"}
+    assert len(videos_by_split["train"]) == 1
+    assert len(videos_by_split["validation"]) == 1
+    assert len(videos_by_split["train"][0]["sha256"]) == 64
+    assert str(tmp_path) not in json.dumps(summary["dataset_fingerprint"])
     predictor = TemporalBallPredictor(
         checkpoint, device="cpu", confidence_threshold=0.0
     )
@@ -214,6 +233,64 @@ def test_whole_video_split_validation_rejects_leakage(tmp_path: Path) -> None:
         raise AssertionError("cross-split video leakage was accepted")
 
 
+def test_split_validation_rejects_shared_semantic_video_id(
+    tmp_path: Path,
+) -> None:
+    """Distinct paths and sequence IDs cannot hide one cross-split video."""
+    manifest = {
+        "sequences": [
+            {
+                "id": "train-clip",
+                "video_id": "shared-source-video",
+                "split": "train",
+                "video": "train.avi",
+                "labels": "train-labels",
+            },
+            {
+                "id": "validation-clip",
+                "video_id": "shared-source-video",
+                "split": "validation",
+                "video": "validation.avi",
+                "labels": "validation-labels",
+            },
+        ]
+    }
+
+    with pytest.raises(ValueError, match="video_id appears in both"):
+        validate_whole_video_splits(manifest, tmp_path)
+
+
+def test_split_validation_rejects_identical_video_bytes(
+    tmp_path: Path,
+) -> None:
+    """Renamed copies of one video cannot cross the dataset split boundary."""
+    train_video = tmp_path / "train-copy.avi"
+    validation_video = tmp_path / "validation-copy.avi"
+    train_video.write_bytes(b"identical-video-content")
+    validation_video.write_bytes(train_video.read_bytes())
+    manifest = {
+        "sequences": [
+            {
+                "id": "train-copy",
+                "video_id": "train-semantic-id",
+                "split": "train",
+                "video": train_video.name,
+                "labels": "train-labels",
+            },
+            {
+                "id": "validation-copy",
+                "video_id": "validation-semantic-id",
+                "split": "validation",
+                "video": validation_video.name,
+                "labels": "validation-labels",
+            },
+        ]
+    }
+
+    with pytest.raises(ValueError, match="video content appears in both"):
+        validate_whole_video_splits(manifest, tmp_path)
+
+
 def test_split_validation_rejects_shared_labels_and_events(
     tmp_path: Path,
 ) -> None:
@@ -247,3 +324,79 @@ def test_split_validation_rejects_shared_labels_and_events(
             raise AssertionError(
                 f"cross-split {resource_type} leakage was accepted"
             )
+
+
+def test_dataset_fingerprint_covers_every_referenced_file_type(
+    tmp_path: Path,
+) -> None:
+    """Video, label, and event byte changes must alter the data digest."""
+    manifest_path = _write_manifest(tmp_path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    baseline = fingerprint_manifest_resources(manifest, tmp_path)
+    assert baseline == fingerprint_manifest_resources(manifest, tmp_path)
+
+    resources = [
+        tmp_path / "train.avi",
+        tmp_path / "train-labels" / "frame_000000.txt",
+        tmp_path / "train.jsonl",
+    ]
+    for resource in resources:
+        original = resource.read_bytes()
+        resource.write_bytes(original + b"fingerprint-change")
+        try:
+            changed = fingerprint_manifest_resources(manifest, tmp_path)
+            assert changed["sha256"] != baseline["sha256"]
+        finally:
+            resource.write_bytes(original)
+
+
+class _FixedConfidenceModel(torch.nn.Module):
+    """Emit a visible argmax with a low deployment detection score."""
+
+    def forward(self, frames: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Return fixed predictions for a validation batch."""
+        batch_size = len(frames)
+        return {
+            "heatmap_logits": torch.full(
+                (batch_size, 1, 8, 8), -2.0, device=frames.device
+            ),
+            "box": torch.tensor(
+                [0.5, 0.5, 0.2, 0.2], device=frames.device
+            ).repeat(batch_size, 1),
+            "visibility_logits": torch.tensor(
+                [4.0, -4.0, -4.0], device=frames.device
+            ).repeat(batch_size, 1),
+        }
+
+
+def test_visible_center_recall_uses_deployment_confidence() -> None:
+    """Validation recall should apply the predictor's joint score threshold."""
+    sample = {
+        "frames": torch.zeros(3, 3, 32, 32),
+        "heatmap": torch.zeros(1, 8, 8),
+        "box": torch.tensor([0.5, 0.5, 0.2, 0.2]),
+        "box_valid": torch.tensor(True),
+        "visibility": torch.tensor(VISIBILITY_VISIBLE),
+        "supervision_valid": torch.tensor(True),
+    }
+    loader = torch.utils.data.DataLoader([sample], batch_size=1)
+    model = _FixedConfidenceModel()
+
+    default_metrics = evaluate(
+        model,
+        loader,
+        torch.device("cpu"),
+        center_radius=0.01,
+    )
+    permissive_metrics = evaluate(
+        model,
+        loader,
+        torch.device("cpu"),
+        center_radius=0.01,
+        confidence_threshold=0.1,
+    )
+
+    assert default_metrics["confidence_threshold"] == 0.25
+    assert default_metrics["visibility_accuracy"] == 1.0
+    assert default_metrics["visible_center_recall"] == 0.0
+    assert permissive_metrics["visible_center_recall"] == 1.0

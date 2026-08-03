@@ -136,6 +136,11 @@ Process multiple images efficiently using consistent detection parameters.
 
 > **Note:** Visual prompting is not available in batch mode due to its interactive nature.
 
+For multiple video clips in one directory, use continuous numeric frame names
+with a distinct prefix for each clip, or place each clip in a separate
+directory. Filenames without numeric indices are treated as one continuous
+sequence in the current list order.
+
 ## Open-Vocabulary Video Tracking
 
 Load the built-in `YOLOE-11-S-TrackTrack` configuration to assign a stable
@@ -240,8 +245,9 @@ python examples/grounding/yoloe/run_yoloe_sam2_video.py \
 ```
 
 The CLI uses a `640 × 640` YOLOE input and confidence `0.25` by default. Both
-values can be changed explicitly with `--input-size` and `--conf`. SAM 2 still
-receives the original extracted frame.
+values can be changed explicitly with `--input-size` and `--conf`. Repeat
+`--class-conf-threshold 'LABEL=CONFIDENCE'` to apply class-specific YOLOE
+thresholds. SAM 2 still receives the original extracted frame.
 
 The output contains:
 
@@ -252,8 +258,9 @@ labels/xanylabeling_review_queue.json
 summary.json                         sources, events, tracks, gaps, and speed
 ```
 
-`summary.json` includes the exact `occlusion_recovery_config`, together with
-`source_counts` and `event_counts`. A same-frame drift repair contributes
+`summary.json` includes the global and class-specific confidence thresholds,
+the exact `occlusion_recovery_config`, `source_counts`, and `event_counts`. A
+same-frame drift repair contributes
 `yoloe_reinitialized_sam2` to `source_counts`. Recovery from the retired pool
 contributes `yoloe_reactivated_sam2`. Rejected propagation and track-break
 signals are counted by event type and are also available with per-frame
@@ -267,7 +274,10 @@ before occlusion and on the first reliable frame after reappearance. Count the
 event as an identity recovery when both values match.
 
 Store one video's reviewed events in one JSONL file. The loader also accepts
-pretty-printed JSON objects separated by whitespace:
+pretty-printed JSON objects separated by whitespace. One evaluation call may
+load multiple files for the same video. It rejects event sets containing more
+than one `video_id` because the prediction and truth paths each identify one
+video:
 
 ```json
 {
@@ -299,8 +309,13 @@ python examples/grounding/yoloe/evaluate_occlusion_events.py \
   --events /path/to/demo.jsonl \
   --predictions /path/to/output-run/labels \
   --ground-truth /path/to/yolo-labels \
+  --retired-track-ttl 150 \
+  --max-lost-frames 10 \
   --output /path/to/output-run/occlusion_metrics.json
 ```
+
+Use the scheduler values from the run. The evaluator measures the retired
+track age after `max_lost_frames`, matching the scheduler's retirement frame.
 
 Ground-truth files must use five-column YOLO detection rows:
 `class_id center_x center_y width height`. The evaluator rejects segmentation
@@ -411,6 +426,9 @@ python examples/grounding/yoloe/run_yoloe_sam2_video.py \
   --prompt 'person.basketball.basketball hoop' \
   --input-size 1280 \
   --conf 0.10 \
+  --class-conf-threshold person=0.25 \
+  --class-conf-threshold basketball=0.10 \
+  --class-conf-threshold 'basketball hoop=0.20' \
   --temporal-ball-model /path/to/temporal-small/best.pt \
   --temporal-ball-conf 0.25 \
   --temporal-ball-label basketball \
@@ -425,6 +443,8 @@ python examples/grounding/yoloe/evaluate_occlusion_events.py \
   --events /path/to/010.jsonl \
   --predictions /path/to/010-temporal-run/labels \
   --ground-truth /path/to/010/labels \
+  --retired-track-ttl 150 \
+  --max-lost-frames 10 \
   --output /path/to/010-temporal-run/occlusion_metrics.json
 ```
 
