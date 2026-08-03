@@ -149,6 +149,65 @@ def test_batch_worker_restarts_frame_indices_for_each_directory() -> None:
     assert [call[2]["frame_index"] for call in manager.calls] == [0, 1, 0]
 
 
+@pytest.mark.parametrize(
+    ("image_list", "expected_indices"),
+    [
+        (
+            [
+                "clip/frame_0001.jpg",
+                "clip/frame_0003.jpg",
+                "clip/frame_0004.jpg",
+            ],
+            [0, 0, 1],
+        ),
+        (
+            [
+                "clip/frame_0002.jpg",
+                "clip/frame_0001.jpg",
+                "clip/frame_0002.jpg",
+            ],
+            [0, 0, 1],
+        ),
+        (
+            [
+                "clip/practice_a_0001.jpg",
+                "clip/practice_b_0002.jpg",
+                "clip/practice_b_0003.jpg",
+            ],
+            [0, 0, 1],
+        ),
+    ],
+    ids=["numeric-gap", "reverse-order", "filename-prefix-change"],
+)
+def test_batch_worker_restarts_indices_at_filename_sequence_boundaries(
+    image_list: list[str], expected_indices: list[int]
+) -> None:
+    """Use natural filename order to isolate same-directory video segments."""
+    manager = RecordingManager()
+    app = SimpleNamespace(
+        auto_labeling_widget=SimpleNamespace(model_manager=manager),
+        cancel_processing=False,
+        image=object(),
+        image_index=0,
+    )
+    worker = batch.BatchProcessingThread(
+        app=app,
+        image_list=image_list,
+        image_index=0,
+        model_type="yoloe_sam2_video",
+        text_prompt="person.vehicle",
+        run_tracker=True,
+        skip_detection=False,
+    )
+
+    with mock.patch.object(batch, "save_auto_labeling_result"):
+        worker.run()
+
+    assert [call[2]["frame_index"] for call in manager.calls] == (
+        expected_indices
+    )
+
+
 def test_batch_model_error_is_raised_to_the_worker() -> None:
     """Batch prediction errors should stop processing before labels are saved."""
 

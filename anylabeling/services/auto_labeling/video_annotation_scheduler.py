@@ -86,7 +86,11 @@ class VideoSchedulerConfig:
     drift_patience: int = 1
     max_lost_frames: int = 10
     mask_threshold: float = 0.0
-    propagation_guard_labels: tuple[str, ...] = ("ball", "basketball")
+    propagation_guard_labels: tuple[str, ...] = (
+        "ball",
+        "basketball",
+        "sports ball",
+    )
     propagation_max_area_ratio: float = 6.0
     propagation_max_center_jump: float = 5.0
     propagation_occluder_labels: tuple[str, ...] = ("person", "player")

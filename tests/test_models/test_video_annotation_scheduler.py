@@ -18,6 +18,10 @@ from anylabeling.services.auto_labeling.video_tracking import (
     QUALITY_TRACK_BREAK,
     VideoDetection,
 )
+from examples.grounding.yoloe.run_yoloe_sam2_video import (
+    build_config as build_cli_config,
+    parse_args as parse_cli_args,
+)
 
 
 def _mask(x1: int, y1: int, x2: int, y2: int) -> np.ndarray:
@@ -203,6 +207,61 @@ def _scheduler(
     scheduler = YOLOESAM2Scheduler(detector, adapter, config=config)
     scheduler.start_sequence("video", "player.ball")
     return scheduler, detector, predictor
+
+
+def test_cli_keeps_baseline_defaults_and_accepts_class_thresholds() -> None:
+    """The explicit 1280 run should match its class-threshold values."""
+    required_args = [
+        "--video",
+        "video.mp4",
+        "--output",
+        "output",
+        "--yoloe-model",
+        "yoloe.pt",
+        "--yoloe-pf-model",
+        "yoloe-pf.pt",
+        "--embedding-model",
+        "embedding.pt",
+        "--sam2-model",
+        "sam2.pt",
+    ]
+
+    baseline = build_cli_config(parse_cli_args(required_args))
+    configured = build_cli_config(
+        parse_cli_args(
+            [
+                *required_args,
+                "--input-size",
+                "1280",
+                "--conf",
+                "0.10",
+                "--class-conf-threshold",
+                "person=0.25",
+                "--class-conf-threshold",
+                "basketball=0.10",
+                "--class-conf-threshold",
+                "basketball hoop=0.20",
+            ]
+        )
+    )
+
+    assert baseline["input_height"] == 640
+    assert baseline["input_width"] == 640
+    assert baseline["conf_threshold"] == 0.25
+    assert baseline["class_conf_thresholds"] == {}
+    assert configured["input_height"] == 1280
+    assert configured["input_width"] == 1280
+    assert configured["conf_threshold"] == 0.10
+    assert configured["class_conf_thresholds"] == {
+        "person": 0.25,
+        "basketball": 0.10,
+        "basketball hoop": 0.20,
+    }
+
+
+def test_sports_ball_is_guarded_by_default() -> None:
+    """The common COCO ball label should receive propagation safeguards."""
+    assert "sports ball" in VideoSchedulerConfig().propagation_guard_labels
 
 
 def test_periodic_detection_and_intermediate_propagation_keep_identity() -> (
@@ -530,6 +589,17 @@ def test_retired_track_recovers_same_class_within_ttl() -> None:
     assert list(scheduler.tracks) == [1]
     assert scheduler.retired_tracks == {}
     assert len(detector.calls) == 3
+    assert not any(
+        event.event_type == QUALITY_TRACK_BREAK
+        for event in rediscovered.events
+    )
+    assert (
+        sum(
+            event.event_type == QUALITY_TRACK_BREAK
+            for event in scheduler.quality.events
+        )
+        == 1
+    )
 
 
 def test_retired_track_gets_new_identity_at_ttl_plus_one() -> None:

@@ -349,8 +349,17 @@ class YOLOESAM2Video(Model):
         self._last_filename = None
 
     @staticmethod
+    def _frame_name_parts(filename: str) -> Optional[tuple[str, int]]:
+        """Extract a stable stem prefix and trailing numeric frame index."""
+        stem = os.path.splitext(os.path.basename(filename))[0]
+        match = re.match(r"^(.*?)(\d+)$", stem)
+        if match is None:
+            return None
+        return match.group(1), int(match.group(2))
+
+    @staticmethod
     def _files_are_consecutive(previous: str, current: str) -> bool:
-        """Check numeric frame suffixes when both filenames provide them.
+        """Check frame order when both filenames provide numeric suffixes.
 
         Args:
             previous (str): Previous normalized frame filename.
@@ -360,15 +369,16 @@ class YOLOESAM2Video(Model):
             bool: ``True`` for adjacent numeric suffixes or when filenames do
             not expose a numeric ordering convention.
         """
-        previous_match = re.search(
-            r"(\d+)$", os.path.splitext(os.path.basename(previous))[0]
-        )
-        current_match = re.search(
-            r"(\d+)$", os.path.splitext(os.path.basename(current))[0]
-        )
-        if previous_match is None or current_match is None:
+        previous_parts = YOLOESAM2Video._frame_name_parts(previous)
+        current_parts = YOLOESAM2Video._frame_name_parts(current)
+        if previous_parts is None or current_parts is None:
             return previous != current
-        return int(current_match.group(1)) == int(previous_match.group(1)) + 1
+        previous_prefix, previous_index = previous_parts
+        current_prefix, current_index = current_parts
+        return (
+            current_prefix == previous_prefix
+            and current_index == previous_index + 1
+        )
 
     def get_review_queue(self) -> list[dict[str, object]]:
         """Return the current JSON-compatible review queue.
@@ -418,7 +428,6 @@ class YOLOESAM2Video(Model):
             )
             if (
                 not restart_sequence
-                and explicit_index is None
                 and self._last_filename is not None
                 and not self._files_are_consecutive(
                     self._last_filename, normalized_filename
