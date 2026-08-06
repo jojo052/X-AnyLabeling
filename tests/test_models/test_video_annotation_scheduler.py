@@ -22,6 +22,7 @@ from anylabeling.services.auto_labeling.video_tracking import (
 )
 from examples.grounding.yoloe.run_yoloe_sam2_video import (
     _offset_annotation_metadata,
+    _offset_event_frames,
     _offset_review_queue,
     build_config as build_cli_config,
     ensure_clean_output,
@@ -308,10 +309,16 @@ def test_start_frame_rebases_exported_frame_numbers() -> None:
     assert rebased_queue[0]["events"][0]["start_frame"] == 501
     assert rebased_queue[0]["events"][0]["end_frame"] == 504
 
+    none_event = {"type": "track_break", "start_frame": None}
+    assert _offset_event_frames(none_event, 500)["start_frame"] is None
+    no_events = _offset_annotation_metadata({"frame_index": 2}, 500)
+    assert no_events["frame_index"] == 502
+    assert no_events["events"] == []
 
-def test_reused_output_directory_is_refused() -> None:
-    """A second run must refuse to overwrite old frames or labels."""
-    output = Path("/tmp/xany-stale-artifacts-avoided")
+
+def test_reused_output_directory_is_refused(tmp_path: Path) -> None:
+    """A second run must refuse to overwrite old run artifacts."""
+    output = tmp_path / "run"
     frame_dir = output / "frames"
     label_dir = output / "labels"
     frame_dir.mkdir(parents=True)
@@ -319,16 +326,24 @@ def test_reused_output_directory_is_refused() -> None:
     (frame_dir / "frame_000000.jpg").write_bytes(b"stale")
     (label_dir / "frame_000000.json").write_text("{}")
 
-    try:
-        with pytest.raises(RuntimeError, match="already contains"):
-            ensure_clean_output(output)
-        assert frame_dir.exists()
-        assert label_dir.exists()
-        assert (frame_dir / "frame_000000.jpg").read_bytes() == b"stale"
-    finally:
-        import shutil
+    with pytest.raises(RuntimeError, match="already contains"):
+        ensure_clean_output(output)
+    assert frame_dir.exists()
+    assert label_dir.exists()
+    assert (frame_dir / "frame_000000.jpg").read_bytes() == b"stale"
 
-        shutil.rmtree(output, ignore_errors=True)
+    (output / "summary.json").write_text("{}")
+    with pytest.raises(RuntimeError, match="summary.json"):
+        ensure_clean_output(output)
+
+
+def test_fresh_output_directory_passes_clean_check(tmp_path: Path) -> None:
+    """An empty output directory is accepted for a new run."""
+    output = tmp_path / "fresh"
+
+    ensure_clean_output(output)
+
+    assert not output.exists()
 
 
 def test_sports_ball_is_guarded_by_default() -> None:

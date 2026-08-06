@@ -313,19 +313,23 @@ def ensure_clean_output(output_dir: Path) -> None:
         output_dir (Path): Destination directory for the current run.
 
     Raises:
-        RuntimeError: If the directory already contains previous frames or
-            labels.
+        RuntimeError: If the directory already contains previous frames,
+            labels, or a summary from an earlier run.
     """
-    stale_dirs = [
-        subdir
-        for subdir in (output_dir / "frames", output_dir / "labels")
-        if subdir.exists()
+    stale_artifacts = [
+        artifact
+        for artifact in (
+            output_dir / "frames",
+            output_dir / "labels",
+            output_dir / "summary.json",
+        )
+        if artifact.exists()
     ]
-    if stale_dirs:
+    if stale_artifacts:
         raise RuntimeError(
             "output directory already contains previous run artifacts; "
-            "choose a fresh directory or remove the existing frames/ and "
-            "labels/ directories manually"
+            "choose a fresh directory or remove the existing frames/, "
+            "labels/, and summary.json manually"
         )
 
 

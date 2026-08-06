@@ -282,9 +282,9 @@ labels/xanylabeling_review_queue.json
 summary.json                         sources, events, tracks, gaps, and speed
 ```
 
-Reusing an output directory is refused when it already contains `frames/`
-or `labels/`, so stale artifacts cannot mix into a new evaluation; remove
-them manually or use a fresh directory. With `--start-frame`, the per-frame
+Reusing an output directory is refused when it already contains `frames/`,
+`labels/`, or `summary.json`, so stale artifacts cannot mix into a new
+evaluation; remove them manually or use a fresh directory. With `--start-frame`, the per-frame
 metadata, the review queue, and the track summaries all report original video
 frame numbers instead of clip-relative indices.
 
