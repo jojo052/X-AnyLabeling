@@ -710,9 +710,25 @@ class SequenceState:
     def record_event(self, event: QualityEvent) -> None:
         """Store an event and update the merged human-review queue.
 
+        A track break extending beyond the latest observation also advances
+        missing-report progress so its later reappearance cannot duplicate it.
+
         Args:
             event (QualityEvent): Quality problem to persist.
         """
+        if (
+            event.event_type == QUALITY_TRACK_BREAK
+            and event.track_id in self.tracks
+        ):
+            track = self.tracks[event.track_id]
+            last_frame = track.last_frame_index
+            if last_frame is not None and event.end_frame > last_frame:
+                previous_report = track.missing_reported_through
+                if (
+                    previous_report is None
+                    or event.end_frame > previous_report
+                ):
+                    track.missing_reported_through = event.end_frame
         event_key = (event.start_frame, event.end_frame)
         last_key = (
             (self.events[-1].start_frame, self.events[-1].end_frame)
@@ -763,15 +779,22 @@ class SequenceState:
             raise ValueError("track frames must be strictly increasing")
         events: list[QualityEvent] = []
         missing_frames = frame_index - previous_frame - 1
+        first_unreported_frame = previous_frame + 1
+        if track.missing_reported_through is not None:
+            first_unreported_frame = max(
+                first_unreported_frame,
+                track.missing_reported_through + 1,
+            )
+        last_missing_frame = frame_index - 1
         if (
             missing_frames > self.thresholds.max_missing_frames
-            and track.missing_reported_through is None
+            and first_unreported_frame <= last_missing_frame
         ):
             events.append(
                 QualityEvent(
                     event_type=QUALITY_TRACK_BREAK,
-                    start_frame=previous_frame + 1,
-                    end_frame=frame_index - 1,
+                    start_frame=first_unreported_frame,
+                    end_frame=last_missing_frame,
                     track_id=track.track_id,
                     severity=float(
                         np.clip(

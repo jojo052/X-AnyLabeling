@@ -1,7 +1,9 @@
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import pytest
+import yaml
 from PIL import Image
 
 pytest.importorskip("lap")
@@ -76,6 +78,25 @@ class FakeDetector:
         self.reset_count += 1
 
 
+class _ThresholdDetector:
+    """Record model thresholds and return scripted observations."""
+
+    def __init__(self, detections: list[VideoDetection]) -> None:
+        self.detections = detections
+        self.threshold_calls: list[float] = []
+
+    def predict_detections(
+        self,
+        image: object,
+        text_prompt: str,
+        conf_threshold: Optional[float] = None,
+    ) -> list[VideoDetection]:
+        """Record the effective model threshold and return detections."""
+        del image, text_prompt
+        self.threshold_calls.append(conf_threshold)
+        return self.detections
+
+
 def _model() -> YOLOESAM2Video:
     """Construct the composite wrapper without loading inference backends."""
     model = YOLOESAM2Video.__new__(YOLOESAM2Video)
@@ -93,6 +114,56 @@ def _frame(path: Path) -> str:
     """Create a small RGB frame and return its path."""
     Image.new("RGB", (8, 6), "white").save(path)
     return str(path)
+
+
+def test_class_threshold_below_global_keeps_low_score_detections() -> None:
+    """A per-class floor under the global conf must still yield output."""
+    detections = [
+        VideoDetection(
+            bbox=np.asarray([1, 1, 4, 4], dtype=np.float64),
+            label="ball",
+            score=0.12,
+            class_id=0,
+            mask=None,
+        ),
+        VideoDetection(
+            bbox=np.asarray([1, 1, 4, 4], dtype=np.float64),
+            label="ball",
+            score=0.05,
+            class_id=0,
+            mask=None,
+        ),
+        VideoDetection(
+            bbox=np.asarray([1, 1, 4, 4], dtype=np.float64),
+            label="player",
+            score=0.20,
+            class_id=1,
+            mask=None,
+        ),
+        VideoDetection(
+            bbox=np.asarray([1, 1, 4, 4], dtype=np.float64),
+            label="player",
+            score=0.30,
+            class_id=1,
+            mask=None,
+        ),
+    ]
+    detector = _ThresholdDetector(detections)
+    model = YOLOESAM2Video.__new__(YOLOESAM2Video)
+    model.config = {
+        "conf_threshold": 0.25,
+        "class_conf_thresholds": {"ball": 0.10},
+    }
+    model.class_conf_thresholds = {"ball": 0.10}
+    model.detector = detector
+
+    kept = model._detect_frame(
+        np.zeros((8, 6, 3), dtype=np.uint8), "player.ball"
+    )
+
+    assert detector.threshold_calls == [0.10]
+    assert [detection.label for detection in kept] == ["ball", "player"]
+    assert [detection.score for detection in kept] == [0.12, 0.30]
 
 
 def test_prompt_change_restarts_sequence_and_drops_old_temporal_state(
@@ -130,6 +201,71 @@ def test_repeating_or_reversing_interactive_frame_restarts_sequence(
 
     assert model.scheduler.processed == [0, 1, 0, 0]
     assert len(model.scheduler.starts) == 3
+
+
+@pytest.mark.parametrize(
+    ("relative_paths", "artificial_indices", "expected_indices"),
+    [
+        (
+            ["frame_0001.jpg", "frame_0003.jpg"],
+            [0, 1],
+            [0, 0],
+        ),
+        (
+            ["frame_0002.jpg", "frame_0001.jpg"],
+            [0, 1],
+            [0, 0],
+        ),
+        (
+            [
+                "clip_a/frame_0001.jpg",
+                "clip_a/frame_0002.jpg",
+                "clip_b/frame_0001.jpg",
+            ],
+            [0, 1, 2],
+            [0, 1, 0],
+        ),
+        (
+            [
+                "clip/practice_a_0001.jpg",
+                "clip/practice_b_0002.jpg",
+            ],
+            [0, 1],
+            [0, 0],
+        ),
+        (
+            ["clip/alpha.jpg", "clip/beta.jpg", "clip/gamma.jpg"],
+            [0, 1, 2],
+            [0, 1, 2],
+        ),
+    ],
+    ids=[
+        "numeric-gap",
+        "reverse-order",
+        "directory-change",
+        "filename-prefix-change",
+        "unparseable-fallback",
+    ],
+)
+def test_explicit_frame_index_does_not_bypass_filename_sequence_boundaries(
+    tmp_path: Path,
+    relative_paths: list[str],
+    artificial_indices: list[int],
+    expected_indices: list[int],
+) -> None:
+    """Resolve sequence frames from filenames before artificial indices."""
+    model = _model()
+    frames = []
+    for relative_path in relative_paths:
+        path = tmp_path / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frames.append(_frame(path))
+
+    for artificial_index, frame in zip(artificial_indices, frames):
+        model.predict_shapes(object(), frame, "player", True, artificial_index)
+
+    assert model.scheduler.processed == expected_indices
+    assert len(model.scheduler.starts) == expected_indices.count(0)
 
 
 def test_annotation_conversion_preserves_identity_and_review_metadata() -> (
@@ -185,6 +321,17 @@ def test_annotation_conversion_preserves_identity_and_review_metadata() -> (
 
     metadata = model._annotation_metadata(annotation)
     assert metadata["frame_index"] == 4
+    assert metadata["sources"] == {9: "sam2_propagation"}
+    assert metadata["events"] == [
+        {
+            "type": QUALITY_MODEL_DISAGREEMENT,
+            "start_frame": 4,
+            "end_frame": 4,
+            "track_id": 9,
+            "severity": 0.8,
+            "metrics": {},
+        }
+    ]
     assert metadata["review_required"] is True
     assert metadata["review_reasons"] == [QUALITY_MODEL_DISAGREEMENT]
 
@@ -201,3 +348,26 @@ def test_reset_tracker_clears_both_backends_and_sequence_paths() -> None:
     assert model.detector.reset_count == 1
     assert model._sequence_directory is None
     assert model._last_filename is None
+
+
+def test_bc_config_keeps_generic_detector_defaults() -> None:
+    """Expose B/C recovery controls without basketball experiment settings."""
+    config_path = (
+        Path(__file__).parents[2]
+        / "anylabeling/configs/auto_labeling"
+        / "yoloe_11s_sam2_tiny_video.yaml"
+    )
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+
+    assert config["input_height"] == 640
+    assert config["input_width"] == 640
+    assert config["conf_threshold"] == pytest.approx(0.25)
+    assert config["class_conf_thresholds"] == {}
+    assert config["propagation_guard_labels"] == [
+        "ball",
+        "basketball",
+        "sports ball",
+    ]
+    assert config["propagation_occluder_labels"] == ["person", "player"]
+    assert config["propagation_max_occluder_overlap"] == pytest.approx(1.0)
+    assert config["retired_track_ttl"] == 150

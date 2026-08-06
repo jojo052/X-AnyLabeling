@@ -195,6 +195,44 @@ class YOLOESAM2Video(Model):
             drift_patience=int(self.config.get("drift_patience", 1)),
             max_lost_frames=int(self.config.get("max_lost_frames", 10)),
             mask_threshold=float(self.config.get("sam2_mask_threshold", 0.0)),
+            propagation_guard_labels=tuple(
+                self.config.get(
+                    "propagation_guard_labels", ["ball", "basketball"]
+                )
+            ),
+            propagation_max_area_ratio=float(
+                self.config.get("propagation_max_area_ratio", 6.0)
+            ),
+            propagation_max_center_jump=float(
+                self.config.get("propagation_max_center_jump", 5.0)
+            ),
+            propagation_occluder_labels=tuple(
+                self.config.get(
+                    "propagation_occluder_labels", ["person", "player"]
+                )
+            ),
+            propagation_max_occluder_overlap=float(
+                self.config.get("propagation_max_occluder_overlap", 1.0)
+            ),
+            propagation_occluder_check_interval=int(
+                self.config.get("propagation_occluder_check_interval", 3)
+            ),
+            retired_track_ttl=int(self.config.get("retired_track_ttl", 150)),
+            reactivation_center_threshold=float(
+                self.config.get("reactivation_center_threshold", 3.0)
+            ),
+            reactivation_center_growth=float(
+                self.config.get("reactivation_center_growth", 0.06)
+            ),
+            reactivation_max_center_threshold=float(
+                self.config.get("reactivation_max_center_threshold", 12.0)
+            ),
+            reactivation_max_area_ratio=float(
+                self.config.get("reactivation_max_area_ratio", 4.0)
+            ),
+            reactivation_time_penalty=float(
+                self.config.get("reactivation_time_penalty", 0.50)
+            ),
             duplicate_mask_iou_threshold=float(
                 self.config.get("duplicate_mask_iou_threshold", 0.92)
             ),
@@ -259,14 +297,25 @@ class YOLOESAM2Video(Model):
         Returns:
             list[VideoDetection]: Open-vocabulary observations.
         """
+        global_threshold = float(self.config.get("conf_threshold", 0.25))
+        class_thresholds = {
+            str(label): float(threshold)
+            for label, threshold in self.class_conf_thresholds.items()
+        }
+        floor_threshold = min(
+            global_threshold,
+            min(class_thresholds.values(), default=global_threshold),
+        )
         detections = self.detector.predict_detections(
-            Image.fromarray(frame.astype(np.uint8, copy=False)), text_prompt
+            Image.fromarray(frame.astype(np.uint8, copy=False)),
+            text_prompt,
+            conf_threshold=floor_threshold,
         )
         return [
             detection
             for detection in detections
             if detection.score
-            >= self.class_conf_thresholds.get(detection.label, 0.0)
+            >= class_thresholds.get(detection.label, global_threshold)
         ]
 
     def set_auto_labeling_iou(self, value: float) -> None:
@@ -311,8 +360,17 @@ class YOLOESAM2Video(Model):
         self._last_filename = None
 
     @staticmethod
+    def _frame_name_parts(filename: str) -> Optional[tuple[str, int]]:
+        """Extract a stable stem prefix and trailing numeric frame index."""
+        stem = os.path.splitext(os.path.basename(filename))[0]
+        match = re.match(r"^(.*?)(\d+)$", stem)
+        if match is None:
+            return None
+        return match.group(1), int(match.group(2))
+
+    @staticmethod
     def _files_are_consecutive(previous: str, current: str) -> bool:
-        """Check numeric frame suffixes when both filenames provide them.
+        """Check frame order when both filenames provide numeric suffixes.
 
         Args:
             previous (str): Previous normalized frame filename.
@@ -322,15 +380,16 @@ class YOLOESAM2Video(Model):
             bool: ``True`` for adjacent numeric suffixes or when filenames do
             not expose a numeric ordering convention.
         """
-        previous_match = re.search(
-            r"(\d+)$", os.path.splitext(os.path.basename(previous))[0]
-        )
-        current_match = re.search(
-            r"(\d+)$", os.path.splitext(os.path.basename(current))[0]
-        )
-        if previous_match is None or current_match is None:
+        previous_parts = YOLOESAM2Video._frame_name_parts(previous)
+        current_parts = YOLOESAM2Video._frame_name_parts(current)
+        if previous_parts is None or current_parts is None:
             return previous != current
-        return int(current_match.group(1)) == int(previous_match.group(1)) + 1
+        previous_prefix, previous_index = previous_parts
+        current_prefix, current_index = current_parts
+        return (
+            current_prefix == previous_prefix
+            and current_index == previous_index + 1
+        )
 
     def get_review_queue(self) -> list[dict[str, object]]:
         """Return the current JSON-compatible review queue.
@@ -380,7 +439,6 @@ class YOLOESAM2Video(Model):
             )
             if (
                 not restart_sequence
-                and explicit_index is None
                 and self._last_filename is not None
                 and not self._files_are_consecutive(
                     self._last_filename, normalized_filename
@@ -511,6 +569,18 @@ class YOLOESAM2Video(Model):
             "sequence_id": self.scheduler.sequence_id,
             "frame_index": annotation.frame_index,
             "keyframe": annotation.keyframe,
+            "sources": dict(annotation.sources),
+            "events": [
+                {
+                    "type": event.event_type,
+                    "start_frame": event.start_frame,
+                    "end_frame": event.end_frame,
+                    "track_id": event.track_id,
+                    "severity": event.severity,
+                    "metrics": event.metrics,
+                }
+                for event in annotation.events
+            ],
             "review_required": bool(reasons),
             "review_reasons": reasons,
             "review_queue": self.scheduler.review_queue(),

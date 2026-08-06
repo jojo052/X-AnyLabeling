@@ -1,6 +1,7 @@
 import base64
 import json
 import os.path as osp
+import re
 from PIL import Image
 
 from PyQt6 import QtWidgets
@@ -33,6 +34,75 @@ from anylabeling.views.labeling.utils.style import get_msg_box_style
 from anylabeling.views.labeling.widgets.popup import Popup
 
 __all__ = ["run_all_images"]
+
+
+_FRAME_INDEX_PATTERN: re.Pattern[str] = re.compile(r"^(.*?)(\d+)$")
+
+
+def _frame_name_parts(filename: str) -> tuple[str, int] | None:
+    """Return a stable filename prefix and trailing numeric frame index.
+
+    Args:
+        filename (str): Frame image path whose stem may end in digits.
+
+    Returns:
+        tuple[str, int] | None: Stem prefix and numeric index when available.
+    """
+    stem = osp.splitext(osp.basename(filename))[0]
+    match = _FRAME_INDEX_PATTERN.match(stem)
+    if match is None:
+        return None
+    return match.group(1), int(match.group(2))
+
+
+class _SequenceFrameResolver:
+    """Map naturally ordered files to sequence-relative frame indices."""
+
+    def __init__(self) -> None:
+        """Initialize empty state for a new batch sequence.
+
+        Returns:
+            None: Resolver state is initialized in place.
+        """
+        self.directory: str | None = None
+        self.filename: str | None = None
+        self.name_parts: tuple[str, int] | None = None
+        self.frame_index: int = -1
+
+    def resolve(self, filename: str) -> int:
+        """Resolve a frame's zero-based index within its current segment.
+
+        Args:
+            filename (str): Frame image path in natural batch order.
+
+        Returns:
+            int: Zero for a new segment or the next sequential frame index.
+        """
+        normalized_filename = osp.abspath(filename)
+        directory = osp.dirname(normalized_filename)
+        name_parts = _frame_name_parts(normalized_filename)
+        same_sequence = (
+            self.filename is not None
+            and directory == self.directory
+            and normalized_filename != self.filename
+        )
+        if (
+            same_sequence
+            and self.name_parts is not None
+            and name_parts is not None
+        ):
+            previous_prefix, previous_index = self.name_parts
+            current_prefix, current_index = name_parts
+            same_sequence = (
+                current_prefix == previous_prefix
+                and current_index == previous_index + 1
+            )
+
+        self.frame_index = self.frame_index + 1 if same_sequence else 0
+        self.directory = directory
+        self.filename = normalized_filename
+        self.name_parts = name_parts
+        return self.frame_index
 
 
 class TextInputDialog(QDialog):
@@ -345,8 +415,9 @@ class BatchProcessingThread(QThread):
         self.text_prompt = text_prompt
         self.run_tracker = run_tracker
         self.skip_detection = skip_detection
-        self.sequence_directory = None
-        self.sequence_frame_index = -1
+        self.sequence_frame_resolver: _SequenceFrameResolver = (
+            _SequenceFrameResolver()
+        )
 
     def run(self):
         total_images = len(self.image_list)
@@ -367,16 +438,8 @@ class BatchProcessingThread(QThread):
                         self.model_type
                         in _BATCH_PROCESSING_VIDEO_TEXT_PROMPT_MODELS
                     ):
-                        current_directory = osp.abspath(
-                            osp.dirname(image_file)
-                        )
-                        if current_directory != self.sequence_directory:
-                            self.sequence_directory = current_directory
-                            self.sequence_frame_index = 0
-                        else:
-                            self.sequence_frame_index += 1
                         prediction_kwargs["frame_index"] = (
-                            self.sequence_frame_index
+                            self.sequence_frame_resolver.resolve(image_file)
                         )
                     result = self.app.auto_labeling_widget.model_manager.predict_shapes(
                         self.app.image,
@@ -489,8 +552,7 @@ def process_next_image(self, progress_dialog, batch=True):
         self._batch_thread.start()
         return
 
-    sequence_directory = None
-    sequence_frame_index = -1
+    sequence_frame_resolver = _SequenceFrameResolver()
     try:
         while (self.image_index < total_images) and (
             not self.cancel_processing
@@ -517,13 +579,9 @@ def process_next_image(self, progress_dialog, batch=True):
                     "batch": batch,
                 }
                 if model_type in _BATCH_PROCESSING_VIDEO_TEXT_PROMPT_MODELS:
-                    current_directory = osp.abspath(osp.dirname(image_file))
-                    if current_directory != sequence_directory:
-                        sequence_directory = current_directory
-                        sequence_frame_index = 0
-                    else:
-                        sequence_frame_index += 1
-                    prediction_kwargs["frame_index"] = sequence_frame_index
+                    prediction_kwargs["frame_index"] = (
+                        sequence_frame_resolver.resolve(image_file)
+                    )
                 auto_labeling_result = (
                     self.auto_labeling_widget.model_manager.predict_shapes(
                         self.image,

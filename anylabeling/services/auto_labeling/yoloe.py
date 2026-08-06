@@ -446,7 +446,10 @@ class YOLOE(Model):
         return texts
 
     def predict_detections(
-        self, image: Image.Image | np.ndarray, text_prompt: str
+        self,
+        image: Image.Image | np.ndarray,
+        text_prompt: str,
+        conf_threshold: Optional[float] = None,
     ) -> list[VideoDetection]:
         """Return raw YOLOE observations without assigning temporal IDs.
 
@@ -457,6 +460,10 @@ class YOLOE(Model):
         Args:
             image (Image.Image | np.ndarray): Current RGB video frame.
             text_prompt (str): Dot- or comma-separated class vocabulary.
+            conf_threshold (Optional[float]): Model-level confidence floor.
+                When provided it replaces the configured global threshold, so
+                class-specific thresholds below the global value still receive
+                candidate detections.
 
         Returns:
             list[VideoDetection]: Boxes, labels, scores, class IDs, and masks.
@@ -466,7 +473,9 @@ class YOLOE(Model):
         results = model.predict(
             source=image,
             imgsz=self.input_shape,
-            conf=self.conf_thres,
+            conf=self.conf_thres
+            if conf_threshold is None
+            else conf_threshold,
             iou=self.iou_thres,
             verbose=False,
         )
