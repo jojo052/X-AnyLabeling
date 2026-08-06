@@ -247,7 +247,10 @@ python examples/grounding/yoloe/run_yoloe_sam2_video.py \
 The CLI uses a `640 × 640` YOLOE input and confidence `0.25` by default. Both
 values can be changed explicitly with `--input-size` and `--conf`. Repeat
 `--class-conf-threshold 'LABEL=CONFIDENCE'` to apply class-specific YOLOE
-thresholds. SAM 2 still receives the original extracted frame.
+thresholds. A class threshold below the global `--conf` value still takes
+effect because the detector runs with the lowest effective threshold and the
+per-class filter is applied afterward. SAM 2 still receives the original
+extracted frame.
 
 For a basketball run that needs a larger detector input and different class
 thresholds, keep the generic defaults unchanged and pass the experiment values
@@ -278,6 +281,12 @@ labels/frame_XXXXXX.json             editable X-AnyLabeling annotations
 labels/xanylabeling_review_queue.json
 summary.json                         sources, events, tracks, gaps, and speed
 ```
+
+Reusing an output directory is refused when it already contains `frames/`
+or `labels/`, so stale artifacts cannot mix into a new evaluation; remove
+them manually or use a fresh directory. With `--start-frame`, the per-frame
+metadata, the review queue, and the track summaries all report original video
+frame numbers instead of clip-relative indices.
 
 `summary.json` includes the global and class-specific confidence thresholds,
 the exact `occlusion_recovery_config`, `source_counts`, and `event_counts`. A

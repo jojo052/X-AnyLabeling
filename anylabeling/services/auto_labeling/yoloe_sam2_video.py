@@ -297,14 +297,25 @@ class YOLOESAM2Video(Model):
         Returns:
             list[VideoDetection]: Open-vocabulary observations.
         """
+        global_threshold = float(self.config.get("conf_threshold", 0.25))
+        class_thresholds = {
+            str(label): float(threshold)
+            for label, threshold in self.class_conf_thresholds.items()
+        }
+        floor_threshold = min(
+            global_threshold,
+            min(class_thresholds.values(), default=global_threshold),
+        )
         detections = self.detector.predict_detections(
-            Image.fromarray(frame.astype(np.uint8, copy=False)), text_prompt
+            Image.fromarray(frame.astype(np.uint8, copy=False)),
+            text_prompt,
+            conf_threshold=floor_threshold,
         )
         return [
             detection
             for detection in detections
             if detection.score
-            >= self.class_conf_thresholds.get(detection.label, 0.0)
+            >= class_thresholds.get(detection.label, global_threshold)
         ]
 
     def set_auto_labeling_iou(self, value: float) -> None:

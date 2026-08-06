@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import pytest
@@ -77,6 +78,25 @@ class FakeDetector:
         self.reset_count += 1
 
 
+class _ThresholdDetector:
+    """Record model thresholds and return scripted observations."""
+
+    def __init__(self, detections: list[VideoDetection]) -> None:
+        self.detections = detections
+        self.threshold_calls: list[float] = []
+
+    def predict_detections(
+        self,
+        image: object,
+        text_prompt: str,
+        conf_threshold: Optional[float] = None,
+    ) -> list[VideoDetection]:
+        """Record the effective model threshold and return detections."""
+        del image, text_prompt
+        self.threshold_calls.append(conf_threshold)
+        return self.detections
+
+
 def _model() -> YOLOESAM2Video:
     """Construct the composite wrapper without loading inference backends."""
     model = YOLOESAM2Video.__new__(YOLOESAM2Video)
@@ -94,6 +114,56 @@ def _frame(path: Path) -> str:
     """Create a small RGB frame and return its path."""
     Image.new("RGB", (8, 6), "white").save(path)
     return str(path)
+
+
+def test_class_threshold_below_global_keeps_low_score_detections() -> None:
+    """A per-class floor under the global conf must still yield output."""
+    detections = [
+        VideoDetection(
+            bbox=np.asarray([1, 1, 4, 4], dtype=np.float64),
+            label="ball",
+            score=0.12,
+            class_id=0,
+            mask=None,
+        ),
+        VideoDetection(
+            bbox=np.asarray([1, 1, 4, 4], dtype=np.float64),
+            label="ball",
+            score=0.05,
+            class_id=0,
+            mask=None,
+        ),
+        VideoDetection(
+            bbox=np.asarray([1, 1, 4, 4], dtype=np.float64),
+            label="player",
+            score=0.20,
+            class_id=1,
+            mask=None,
+        ),
+        VideoDetection(
+            bbox=np.asarray([1, 1, 4, 4], dtype=np.float64),
+            label="player",
+            score=0.30,
+            class_id=1,
+            mask=None,
+        ),
+    ]
+    detector = _ThresholdDetector(detections)
+    model = YOLOESAM2Video.__new__(YOLOESAM2Video)
+    model.config = {
+        "conf_threshold": 0.25,
+        "class_conf_thresholds": {"ball": 0.10},
+    }
+    model.class_conf_thresholds = {"ball": 0.10}
+    model.detector = detector
+
+    kept = model._detect_frame(
+        np.zeros((8, 6, 3), dtype=np.uint8), "player.ball"
+    )
+
+    assert detector.threshold_calls == [0.10]
+    assert [detection.label for detection in kept] == ["ball", "player"]
+    assert [detection.score for detection in kept] == [0.12, 0.30]
 
 
 def test_prompt_change_restarts_sequence_and_drops_old_temporal_state(

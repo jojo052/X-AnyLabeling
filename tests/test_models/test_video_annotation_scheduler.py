@@ -1,8 +1,10 @@
 """Tests for the YOLOE and SAM 2 video scheduler."""
 
 from collections import deque
+from pathlib import Path
 
 import numpy as np
+import pytest
 
 from anylabeling.services.auto_labeling.sam2_video_adapter import (
     SAM2VideoAdapter,
@@ -19,7 +21,10 @@ from anylabeling.services.auto_labeling.video_tracking import (
     VideoDetection,
 )
 from examples.grounding.yoloe.run_yoloe_sam2_video import (
+    _offset_annotation_metadata,
+    _offset_review_queue,
     build_config as build_cli_config,
+    ensure_clean_output,
     parse_args as parse_cli_args,
 )
 
@@ -257,6 +262,73 @@ def test_cli_keeps_baseline_defaults_and_accepts_class_thresholds() -> None:
         "basketball": 0.10,
         "basketball hoop": 0.20,
     }
+
+
+def test_start_frame_rebases_exported_frame_numbers() -> None:
+    """Exported metadata and review queues use original video frames."""
+    metadata = {
+        "frame_index": 3,
+        "events": [
+            {
+                "type": "track_break",
+                "start_frame": 1,
+                "end_frame": 3,
+                "track_id": 7,
+                "severity": 0.5,
+                "metrics": {},
+            }
+        ],
+    }
+    rebased = _offset_annotation_metadata(metadata, 500)
+    assert rebased["frame_index"] == 503
+    assert rebased["events"][0]["start_frame"] == 501
+    assert rebased["events"][0]["end_frame"] == 503
+    assert rebased["events"][0]["track_id"] == 7
+    assert _offset_annotation_metadata(metadata, 0)["frame_index"] == 3
+
+    queue = [
+        {
+            "start_frame": 1,
+            "end_frame": 4,
+            "track_ids": [7],
+            "reasons": ["track_break"],
+            "events": [
+                {
+                    "type": "track_break",
+                    "start_frame": 1,
+                    "end_frame": 4,
+                    "track_id": 7,
+                }
+            ],
+        }
+    ]
+    rebased_queue = _offset_review_queue(queue, 500)
+    assert rebased_queue[0]["start_frame"] == 501
+    assert rebased_queue[0]["end_frame"] == 504
+    assert rebased_queue[0]["events"][0]["start_frame"] == 501
+    assert rebased_queue[0]["events"][0]["end_frame"] == 504
+
+
+def test_reused_output_directory_is_refused() -> None:
+    """A second run must refuse to overwrite old frames or labels."""
+    output = Path("/tmp/xany-stale-artifacts-avoided")
+    frame_dir = output / "frames"
+    label_dir = output / "labels"
+    frame_dir.mkdir(parents=True)
+    label_dir.mkdir(parents=True)
+    (frame_dir / "frame_000000.jpg").write_bytes(b"stale")
+    (label_dir / "frame_000000.json").write_text("{}")
+
+    try:
+        with pytest.raises(RuntimeError, match="already contains"):
+            ensure_clean_output(output)
+        assert frame_dir.exists()
+        assert label_dir.exists()
+        assert (frame_dir / "frame_000000.jpg").read_bytes() == b"stale"
+    finally:
+        import shutil
+
+        shutil.rmtree(output, ignore_errors=True)
 
 
 def test_sports_ball_is_guarded_by_default() -> None:

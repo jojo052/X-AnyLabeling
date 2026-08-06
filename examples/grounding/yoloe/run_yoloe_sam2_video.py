@@ -264,6 +264,7 @@ def save_frame_result(
     frame_path: Path,
     label_dir: Path,
     result: Any,
+    metadata: Optional[dict[str, Any]] = None,
 ) -> None:
     """Save one X-AnyLabeling JSON frame annotation.
 
@@ -271,6 +272,8 @@ def save_frame_result(
         frame_path (Path): Extracted source-frame path.
         label_dir (Path): Directory receiving frame annotations.
         result (Any): Auto-labeling result containing shapes and metadata.
+        metadata (Optional[dict[str, Any]]): Frame metadata to persist. When
+            omitted, the result's own metadata is used.
 
     Raises:
         RuntimeError: If the extracted frame cannot be reloaded.
@@ -279,7 +282,11 @@ def save_frame_result(
     if image is None:
         raise RuntimeError(f"Could not reload frame: {frame_path}")
     height, width = image.shape[:2]
-    metadata = dict(getattr(result, "metadata", {}) or {})
+    metadata = (
+        dict(metadata)
+        if metadata is not None
+        else dict(getattr(result, "metadata", {}) or {})
+    )
     metadata.pop("review_queue", None)
     data = {
         "version": __version__,
@@ -299,6 +306,97 @@ def save_frame_result(
     )
 
 
+def ensure_clean_output(output_dir: Path) -> None:
+    """Refuse to overwrite artifacts from a reused output directory.
+
+    Args:
+        output_dir (Path): Destination directory for the current run.
+
+    Raises:
+        RuntimeError: If the directory already contains previous frames or
+            labels.
+    """
+    stale_dirs = [
+        subdir
+        for subdir in (output_dir / "frames", output_dir / "labels")
+        if subdir.exists()
+    ]
+    if stale_dirs:
+        raise RuntimeError(
+            "output directory already contains previous run artifacts; "
+            "choose a fresh directory or remove the existing frames/ and "
+            "labels/ directories manually"
+        )
+
+
+def _offset_event_frames(
+    event: dict[str, Any], offset: int
+) -> dict[str, Any]:
+    """Shift one exported event onto original video frame coordinates.
+
+    Args:
+        event (dict[str, Any]): JSON-compatible event record.
+        offset (int): First source-video frame of the processed clip.
+
+    Returns:
+        dict[str, Any]: Event with absolute frame numbers.
+    """
+    rebased = dict(event)
+    for field in ("start_frame", "end_frame"):
+        if rebased.get(field) is not None:
+            rebased[field] = rebased[field] + offset
+    return rebased
+
+
+def _offset_annotation_metadata(
+    metadata: dict[str, Any], offset: int
+) -> dict[str, Any]:
+    """Rebase one frame's exported metadata onto source-video coordinates.
+
+    Args:
+        metadata (dict[str, Any]): Per-frame automatic labeling metadata.
+        offset (int): First source-video frame of the processed clip.
+
+    Returns:
+        dict[str, Any]: Metadata with absolute frame numbers.
+    """
+    if offset == 0:
+        return dict(metadata)
+    rebased = dict(metadata)
+    rebased["frame_index"] = int(rebased.get("frame_index", 0)) + offset
+    rebased["events"] = [
+        _offset_event_frames(event, offset)
+        for event in rebased.get("events", [])
+    ]
+    return rebased
+
+
+def _offset_review_queue(
+    queue: list[dict[str, Any]], offset: int
+) -> list[dict[str, Any]]:
+    """Rebase a review queue onto original video frame coordinates.
+
+    Args:
+        queue (list[dict[str, Any]]): Serialized review intervals.
+        offset (int): First source-video frame of the processed clip.
+
+    Returns:
+        list[dict[str, Any]]: Queue with absolute frame numbers.
+    """
+    return [
+        {
+            **segment,
+            "start_frame": segment["start_frame"] + offset,
+            "end_frame": segment["end_frame"] + offset,
+            "events": [
+                _offset_event_frames(event, offset)
+                for event in segment.get("events", [])
+            ],
+        }
+        for segment in queue
+    ]
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     """Run extraction, inference, annotation saving, and summarization.
 
@@ -311,6 +409,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     output_dir = Path(args.output).resolve()
     frame_dir = output_dir / "frames"
     label_dir = output_dir / "labels"
+    ensure_clean_output(output_dir)
     frame_paths, fps = extract_frames(
         args.video,
         frame_dir,
@@ -340,8 +439,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 run_tracker=True,
                 frame_index=relative_index,
             )
-            save_frame_result(frame_path, label_dir, result)
-            metadata = getattr(result, "metadata", {}) or {}
+            metadata = _offset_annotation_metadata(
+                getattr(result, "metadata", {}) or {}, args.start_frame
+            )
+            save_frame_result(frame_path, label_dir, result, metadata=metadata)
             keyframe_count += int(bool(metadata.get("keyframe")))
             source_counts.update(
                 str(source) for source in metadata.get("sources", {}).values()
@@ -355,7 +456,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 if shape.group_id is None:
                     continue
                 track_id = int(shape.group_id)
-                track_frames[track_id].append(relative_index)
+                track_frames[track_id].append(
+                    args.start_frame + relative_index
+                )
                 track_labels[track_id] = shape.label
         review_queue = model.get_review_queue()
     finally:
@@ -367,7 +470,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             {
                 "version": 1,
                 "sequence_id": str(frame_dir),
-                "segments": review_queue,
+                "start_frame": args.start_frame,
+                "segments": _offset_review_queue(
+                    review_queue, args.start_frame
+                ),
             },
             ensure_ascii=False,
             indent=2,
