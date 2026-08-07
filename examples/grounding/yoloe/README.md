@@ -161,3 +161,38 @@ Tracking can recover brief missed detections within `track_buffer`. Long
 occlusions, visually similar instances, abrupt camera cuts, and fast small
 objects can still cause identity switches. Review these cases before exporting
 training data.
+
+## YOLOE + SAM 2 Video Annotation
+
+The optional `YOLOE-11-S + SAM 2 Video (Tiny)` model combines periodic
+open-vocabulary discovery with mask propagation and persistent identities:
+
+```text
+YOLOE keyframe detection
+→ association with active tracks
+→ SAM 2 prompt registration or refresh
+→ mask propagation between detector keyframes
+→ temporal quality checks
+→ review queue and editable annotations
+```
+
+The scheduler owns each integer identity. The same value is written to
+`Shape.group_id`, passed to SAM 2 as the object ID, and retained by MOT or MOTS
+export.
+
+### Workflow
+
+1. Open a video or an ordered frame directory.
+2. Select `YOLOE-11-S + SAM 2 Video (Tiny)`.
+3. Enter one or more period-separated classes, for example
+   `person.vehicle.traffic light`.
+4. Process the current frame, then run batch processing over consecutive
+   frames.
+5. Review low-confidence, drifting, or broken tracks in the generated review
+   queue.
+6. Correct masks, labels, and `group_id` values with the existing annotation
+   tools before export.
+
+The model resets its temporal state when the prompt, frame directory, or frame
+order changes. Existing frame-independent YOLOE configurations remain
+unchanged.
